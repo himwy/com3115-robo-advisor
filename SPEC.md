@@ -155,6 +155,31 @@ Strategies (key: label):
 `model_selection` is the nested selection path: the volatility and return model in force from each annual refit date (month-end label) onwards. `weights_last` lists all 14 tickers (zero weights included) and is the target at the last rebalance. Ratios whose denominator is zero (no risk, no drawdown) are reported as 0.
 Metric definitions: CAGR geometric; volatility = daily std x sqrt(252); Sharpe = mean daily excess return / daily std x sqrt(252); Sortino uses downside deviation of daily excess returns; max drawdown negative fraction; Calmar = CAGR / |max DD|; VaR/CVaR 95% = historical, daily, reported as positive loss fractions; avg_turnover = mean one-way turnover per rebalance.
 
+## construction.py (portfolio construction v2: the single source of truth for Harbour weights)
+
+**Why v2.** The first design (v1) re-optimised every month with the ML covariance inside both the equilibrium prior and the volatility constraint. In the backtest that produced 25-45% one-way turnover per month (versus about 2% with the Ledoit-Wolf covariance): month-to-month changes in the forecast covariance flip the corner solution of the max-return-at-target-volatility problem, the classic instability of Markowitz optimisation, and costs ate the returns (Balanced: Sharpe 0.22 vs 0.49 without ML). v2 gives each estimate the job it is good at: the slow, shrunk Ledoit-Wolf covariance sets the strategic mix, and the ML volatility forecast, which is genuinely predictive, controls risk.
+
+```python
+@dataclass(frozen=True)
+class Construction:
+    weights: pd.Series          # final target weights (after the overlay)
+    core: pd.Series             # strategic core before the overlay
+    prior: pd.Series            # equilibrium excess returns (Ledoit-Wolf)
+    posterior: pd.Series        # Black-Litterman excess returns
+    core_forecast_vol: float    # sqrt(core' C_ml core): the ML forecast of the core's volatility
+    scale: float                # overlay scale k in (0, 1]
+def harbour_construction(lw_cov, ml_cov, views, confidence, target_vol, overlay_vol_cov=None) -> Construction
+def apply_band(target: pd.Series, current: pd.Series, band: float = REBALANCE_BAND) -> tuple[pd.Series, bool]
+```
+1. **Core** (strategic): prior pi = `RISK_AVERSION` x C_lw x `REFERENCE_WEIGHTS`; posterior = Black-Litterman(pi, C_lw, views, confidence); core = `max_return_for_vol(posterior, C_lw, target_vol)`.
+2. **Risk overlay** (ML): core_forecast_vol = sqrt(core' C_ml core) with C_ml = ML vols x Ledoit-Wolf correlation. Scale k = min(1, target_vol / core_forecast_vol); weights = k x core + (1 - k) moved into `OVERLAY_ASSET` (SHY, the cash-like ETF). The target volatility therefore acts as a **ceiling**: when the model forecasts that risk will exceed the client's budget, the portfolio de-risks; it never levers up. SHY may exceed `MAX_WEIGHT` only through the overlay (the cap applies to the strategic core). `overlay_vol_cov` lets the backtest swap in an EWMA covariance for the ablation.
+3. **Rebalancing band** (backtest and live rebalancing; not applied to a fresh recommendation): monthly monitoring; trade to the new target only if some asset is more than `REBALANCE_BAND` = 5 percentage points away from its target, otherwise keep the drifted holdings (a common practitioner threshold rule; it trades only when the change matters).
+
+Backtest strategies after v2 (keys unchanged for benchmarks):
+- `robo_1` ... `robo_5`: Harbour v2 (core + ML overlay + band).
+- Ablations on profile 3 (group "ablation"): `abl_v1` (the v1 design, kept for the record), `abl_no_overlay` (core only, with band), `abl_ewma_overlay` (overlay driven by RiskMetrics EWMA vol instead of ML: does ML beat the simple baseline?), `abl_no_views` (confidence 0), `abl_no_band` (rebalance fully every month), `abl_conf_100` (confidence 1.0). The ablation strategies replace the v1 ablation keys.
+- Each strategy entry may carry `"description"` (one sentence) and robo entries carry `"overlay_share"`: fraction of months in which the overlay de-risked (k < 1) and `"avg_scale"`.
+
 ## advisor.py
 
 ```python
@@ -163,7 +188,7 @@ def build_portfolio(level: int | None = None, target_vol: float | None = None, a
 def market_overview() -> dict                                            # the /api/market payload
 def invalidate_cache() -> None                                           # after a data refresh
 ```
-Uses the latest snapshot date as `asof`. Caches the fitted models and forecast in memory (first call may take a few seconds; later calls must be < 1 s).
+Uses the latest snapshot date as `asof`. Caches the fitted models and forecast in memory (first call may take a few seconds; later calls must be < 1 s). Weights come from `construction.harbour_construction` (same code as the backtest; no band for a fresh recommendation).
 
 ## API (FastAPI, `robo.api:app`, run `uvicorn robo.api:app --port 8000`)
 
@@ -174,15 +199,15 @@ All JSON, snake_case. Errors: 422 for validation, 503 with `{"detail": "..."}` i
 | GET | `/api/health` | | `{"status": "ok", "version": "1.0.0", "data_last_date": "2026-11-20"}` |
 | GET | `/api/universe` | | `{"assets": [{"ticker","name","asset_class","description"}]}` |
 | GET | `/api/questionnaire` | | `{"questions": [{"id","text","help","dimension","options":[{"value","label"}]}], "profiles": [profile]}` |
-| POST | `/api/profile` | `{"answers": {"age": 2, ...}}` | risk_profile result (above) |
-| POST | `/api/portfolio` | `{"level": 3, "amount": 100000, "target_vol": null, "view_confidence": 0.25}` | portfolio (below) |
+| POST | `/api/profile` | `{"answers": {"age": 2, ...}}` | risk_profile result (above) plus `"profile_id": "uuid4"` |
+| POST | `/api/portfolio` | `{"level": 3, "amount": 100000, "target_vol": null, "view_confidence": 0.25, "profile_id": null}` | portfolio (below) |
 | GET | `/api/backtest` | | `data/cache/backtest.json` |
 | GET | `/api/model` | | `data/cache/model_eval.json` |
 | GET | `/api/market` | | market overview (below) |
 | POST | `/api/refresh` | | `{"ok": true, "meta": {...}}` or `{"ok": false, "error": "...", "meta": {...existing}}` |
 | GET | `/api/audit` | `?limit=20` | `{"records": [{"advice_id","timestamp_utc","level","target_vol","amount","weights":{},"model_version","data_asof"}]}` |
 
-Every successful `/api/portfolio` call appends one JSON line to `data/cache/advice_log.jsonl` (record keeping for suitability; see docs/REGULATORY.md).
+Audit log (record keeping for suitability; see docs/REGULATORY.md): every successful `/api/profile` call appends a `{"event": "profile", "profile_id", "timestamp_utc", "answers", "result": {level, capacity, willingness, binding, caps_applied, warnings}}` line, and every successful `/api/portfolio` call appends an `{"event": "advice", "advice_id", "profile_id" (or null when a profile was picked manually), "timestamp_utc", "level", "target_vol", "amount", "view_confidence", "method_default": bool (false if the caller changed view_confidence or target_vol from the firm defaults), "weights", "overlay_scale", "model_version", "data_asof"}` line to `data/cache/advice_log.jsonl`. `/api/audit` returns both kinds, newest first.
 
 Portfolio payload:
 ```json
@@ -194,10 +219,13 @@ Portfolio payload:
  "profile_points": [{"level": 1, "name": "Conservative", "volatility": 0.04, "return": 0.05}],
  "asset_points": [{"ticker": "SPY", "volatility": 0.17, "return": 0.08}],
  "projection": {"years": [0,1,...,10], "p5": [], "p25": [], "p50": [], "p75": [], "p95": []},
- "method": {"covariance": "ML volatility x Ledoit-Wolf correlation (3y)", "expected_returns": "Black-Litterman: equilibrium prior + ML views",
-            "view_confidence": 0.25, "tau": 0.05, "risk_aversion": 2.5, "max_weight": 0.35, "model_version": "1.0.0"}}
+ "overlay": {"core_forecast_vol": 0.12, "scale": 0.83, "applied": true, "into": "SHY",
+             "explanation": "The model forecasts 12.0% volatility for the core mix, above your 10.0% budget, so 17% is held in short-term Treasuries."},
+ "method": {"covariance": "Strategic core: Ledoit-Wolf (3y). Risk overlay: ML volatility x Ledoit-Wolf correlation",
+            "expected_returns": "Black-Litterman: equilibrium prior + ML views",
+            "view_confidence": 0.25, "tau": 0.05, "risk_aversion": 2.5, "max_weight": 0.35, "rebalance_band": 0.05, "model_version": "2.0.0"}}
 ```
-Returns in `holdings`, `frontier`, `profile_points`, `asset_points` and `expected_return` are total (rf added). `holdings` lists all 14 assets sorted by weight descending. Projection: Monte Carlo with monthly lognormal steps from the portfolio's expected return and volatility, `PROJECTION_PATHS` paths, seeded; values in currency, starting at `amount`.
+Each holding also carries `"core_weight"` (before the overlay). `volatility` is the ML-forecast volatility of the final weights; `frontier`, `profile_points` and `asset_points` are computed with the Ledoit-Wolf covariance and posterior returns (the strategic view). Returns in `holdings`, `frontier`, `profile_points`, `asset_points` and `expected_return` are total (rf added). `holdings` lists all 14 assets sorted by weight descending. Projection: Monte Carlo with monthly lognormal steps from the portfolio's expected return and volatility, `PROJECTION_PATHS` paths, seeded; values in currency, starting at `amount`.
 
 Market payload:
 ```json
@@ -217,4 +245,5 @@ Vite + React 18/19 + TypeScript, in `frontend/`. Dev server on 5173 proxies `/ap
 
 - 2026-11-21: initial spec.
 - 2026-11-21: `BACKTEST_START` moved to 2012-03-31, the first out-of-sample ML forecast (features need a 252-day warm-up, then `MIN_TRAIN_MONTHS`). Panel dates are calendar month-end labels (may fall on a weekend); look predictions up with an as-of rule, never exact trading-day keys. `risk_profile.profile_for_level(level)` added. `forecast.fit_models` accepts `selected={"vol","ret"}` to skip re-selection. The backtest selects models with nested walk-forward selection (only out-of-sample results dated before each refit), so it carries no model-selection look-ahead.
+- 2026-11-21: portfolio construction v2 (`construction.py`: Ledoit-Wolf strategic core + ML volatility overlay + 5-point rebalancing band) after the v1 backtest showed 25-45% monthly turnover; v1 kept as ablation `abl_v1`. New config `REBALANCE_BAND`, `OVERLAY_ASSET`. Portfolio payload gains `overlay` and `holdings[].core_weight`; `/api/profile` returns `profile_id`; audit log records profile events and method deviations.
 - 2026-11-21: `forecast.walk_forward_predictions_nested` added (nested model selection with theory-based defaults until 24 months of out-of-sample history exist); `backtest.json` gains `model_selection` (the selection path, `[{"from", "vol", "ret"}]`) and the backtest uses the nested predictions instead of `walk_forward_predictions`. Backtest conventions written into the spec: rebalance on the last trading day of the month, forecasts looked up by calendar month-end label, weekly dates are last trading days of the week, first purchase not charged, turnover one-way.

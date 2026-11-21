@@ -90,4 +90,8 @@ BACKTEST_START = "2012-03-31"  # first rebalance date = first out-of-sample ML f
 PROJECTION_YEARS = 10
 PROJECTION_PATHS = 5000
 
-MODEL_VERSION = "1.0.0"
+# Portfolio construction v2 (see SPEC.md "construction.py").
+REBALANCE_BAND = 0.05      # trade only when an asset is >5 percentage points off target
+OVERLAY_ASSET = "SHY"      # cash-like ETF that absorbs the risk overlay's de-risking
+
+MODEL_VERSION = "2.0.0"
