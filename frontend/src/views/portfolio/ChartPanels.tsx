@@ -1,10 +1,47 @@
-import type { PortfolioResponse } from "../../api/types";
+import type { FrontierPoint, PortfolioResponse } from "../../api/types";
 import { LineChart } from "../../charts/LineChart";
 import type { ChartBand, ChartSeries } from "../../charts/LineChart";
 import { FrontierChart } from "../../charts/FrontierChart";
 import { Panel } from "../../components/Primitives";
-import { hkd, hkdCompact, pct } from "../../lib/format";
+import { dec, hkd, hkdCompact, pct } from "../../lib/format";
 import { INK } from "../../lib/palette";
+
+/** A shortfall smaller than this (as an annual fraction) is treated as sitting on the line. */
+const ON_THE_LINE = 0.0005;
+
+/** The frontier's return at a volatility, joining its points with straight lines; null outside the drawn range. */
+function frontierReturnAt(frontier: FrontierPoint[], volatility: number): number | null {
+  for (let i = 1; i < frontier.length; i += 1) {
+    const from = frontier[i - 1];
+    const to = frontier[i];
+    if (volatility >= from.volatility && volatility <= to.volatility) {
+      const span = to.volatility - from.volatility;
+      return span === 0 ? from.return : from.return + ((volatility - from.volatility) / span) * (to.return - from.return);
+    }
+  }
+  return null;
+}
+
+/**
+ * Says where the portfolio sits against the frontier and why it can fall below it.
+ *
+ * The line is built from the slow, strategic Ledoit-Wolf risk estimates. The
+ * portfolio's volatility is the machine-learning forecast for the final weights,
+ * and when the risk overlay has moved part of the core into short-term
+ * Treasuries both its risk and its expected return are lower than the core's.
+ */
+function frontierCaption(portfolio: PortfolioResponse): string {
+  const onLine = frontierReturnAt(portfolio.frontier, portfolio.volatility);
+  const shortfall = onLine === null ? 0 : onLine - portfolio.expected_return;
+  const base = "The line is drawn from the strategic Ledoit-Wolf risk estimates for the core mix.";
+  if (shortfall <= ON_THE_LINE) return `${base} This portfolio sits on it at its volatility.`;
+  const gap = `${dec(shortfall * 100, 1)} percentage points`;
+  const forecast = "The volatility shown for this portfolio is the model's forecast for the final weights, so it can differ from the strategic estimate the line uses.";
+  const overlay = portfolio.overlay.applied
+    ? ` Holding part of the portfolio in ${portfolio.overlay.into}, short-term Treasuries, keeps it within your volatility budget but lowers expected return as well as risk, which is why it falls below the line.`
+    : "";
+  return `${base} This portfolio sits ${gap} below it at its volatility. ${forecast}${overlay}`;
+}
 
 /**
  * Risk against return for every portfolio the optimiser considered.
@@ -27,6 +64,7 @@ export function FrontierPanel({ portfolio }: { portfolio: PortfolioResponse }) {
         current={{ volatility: portfolio.volatility, expectedReturn: portfolio.expected_return, level: portfolio.level }}
         names={names}
       />
+      <p className="panel__foot">{frontierCaption(portfolio)}</p>
     </Panel>
   );
 }

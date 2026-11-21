@@ -11,18 +11,22 @@ it is easy to audit (and to test).
 What is compared
     * Benchmarks: equal weight, 60/40, classic Markowitz (sample mean and
       covariance, maximum Sharpe) and minimum variance.
-    * Harbour, one portfolio per risk profile: Black-Litterman returns (a
-      market-implied prior tilted by machine-learning views) and a covariance
-      matrix built from machine-learning volatility forecasts, then the best
-      portfolio that fits inside the profile's volatility budget.
-    * Ablations of the middle profile, which switch one ingredient off at a time
-      (the ML covariance, the ML views) or turn the views up, to show what each
-      ingredient is worth.
+    * Harbour, one portfolio per risk profile: a strategic core from
+      Black-Litterman returns (a market-implied prior tilted by machine-learning
+      views whose size is set by the forecaster's demonstrated skill) on a
+      shrunk covariance, a machine-learning volatility overlay that de-risks when
+      the forecast exceeds the budget, and a rebalancing band.
+    * Ablations of the middle profile: the earlier designs (v1 and v2), then one
+      ingredient switched off or changed at a time (overlay, ML versus EWMA
+      volatility, views, band, view confidence), to show what each is worth.
 
 Machine-learning inputs come from ``forecast.walk_forward_predictions_nested``:
 models refitted every year on rows that had finished by then, and, unlike a plain
 walk-forward, with the *choice* of model made only from results available at each
-refit.  The chosen models are reported as ``model_selection``.
+refit.  The chosen models are reported as ``model_selection``.  The same module
+supplies the skill of the return model in force at each date (its mean rank IC on
+forecasts dated before that date, zero until 24 months of them exist), which sizes
+the return views and is reported as ``view_skill``.
 
 Conventions
     * Rebalancing happens at the close of the last trading day of each month.  The
@@ -65,7 +69,7 @@ from .config import (
     TRANSACTION_COST_BPS,
     VIEW_CONFIDENCE,
 )
-from .construction import apply_band, harbour_construction
+from .construction import apply_band, equilibrium_prior, harbour_construction, skill_scaled_views
 from .data import (
     daily_log_returns,
     daily_returns,
@@ -108,7 +112,12 @@ class Snapshot:
     * ``ml_cov``: machine-learning volatility forecasts on that matrix's correlations.
     * ``ewma_cov``: RiskMetrics EWMA volatilities on that matrix's correlations, the
       simple benchmark the machine-learning forecast has to beat.
-    * ``views``: annualised excess-return views (12 x the monthly ML forecast).
+    * ``views``: raw annualised excess-return views (12 x the monthly ML forecast), as
+      the v1 and v2 designs used them.
+    * ``ic``: skill of the return model in force, its mean rank IC on out-of-sample
+      forecasts dated before ``date`` (0 until 24 months of them exist).
+    * ``skilled_views``: the views of the current design, the equilibrium prior tilted
+      by ``construction.skill_scaled_views`` in proportion to ``ic``.
     * ``sample_mu`` and ``sample_cov``: annualised sample mean and covariance of the last
       ``SAMPLE_MEAN_LOOKBACK_MONTHS`` monthly returns (the classic Markowitz inputs).
     * ``rf``: annualised risk-free rate (T-bill yield) on the date.
@@ -120,6 +129,8 @@ class Snapshot:
     ml_cov: pd.DataFrame
     ewma_cov: pd.DataFrame
     views: pd.Series
+    ic: float
+    skilled_views: pd.Series
     sample_mu: pd.Series
     sample_cov: pd.DataFrame
 
@@ -153,15 +164,26 @@ def _forecasts_for(predictions: pd.DataFrame, date: pd.Timestamp) -> pd.DataFram
     return rows.reindex(list(TICKERS))
 
 
+def _skill_for(skill: pd.Series, date: pd.Timestamp) -> float:
+    """The return model's IC track record at the close of ``date`` (looked up by its calendar month-end label)."""
+    label = month_label(date)
+    try:
+        return float(skill.loc[label])
+    except KeyError as error:
+        raise KeyError(f"No view skill for the month ending {label.date()}") from error
+
+
 def snapshot_at(date: pd.Timestamp, prices: pd.DataFrame, macro: pd.DataFrame,
-                predictions: pd.DataFrame) -> Snapshot:
+                predictions: pd.DataFrame, skill: pd.Series) -> Snapshot:
     """Assemble the data available at the close of the month-end trading day ``date``.
 
     Prices and macro series are cut at ``date`` before anything is computed, and the
     forecasts are the ones labelled with ``date``'s month, which were made from data
-    up to that close.  Anything dated later is never read.  Because a forecast covers
-    the whole month, ``date`` must be that month's last trading day; any other date
-    would pair it with a forecast made from later prices, so it is refused.
+    up to that close.  ``skill`` maps month-end labels to the IC of the return model
+    in force, each computed from forecasts dated before its label.  Anything dated
+    later is never read.  Because a forecast covers the whole month, ``date`` must be
+    that month's last trading day; any other date would pair it with a forecast made
+    from later prices, so it is refused.
     """
     date = pd.Timestamp(date)
     if list(last_trading_days(prices.index, [month_label(date)])) != [date]:
@@ -170,6 +192,7 @@ def snapshot_at(date: pd.Timestamp, prices: pd.DataFrame, macro: pd.DataFrame,
     daily = daily_returns(prices).tail(COV_LOOKBACK_DAYS)
     monthly = monthly_returns(prices).tail(SAMPLE_MEAN_LOOKBACK_MONTHS)
     forecasts = _forecasts_for(predictions, date)
+    ic = _skill_for(skill, date)
     lw_cov = ledoit_wolf_cov(daily, TRADING_DAYS)
     correlation = _correlation(lw_cov)
     return Snapshot(
@@ -179,6 +202,8 @@ def snapshot_at(date: pd.Timestamp, prices: pd.DataFrame, macro: pd.DataFrame,
         ml_cov=cov_from_vol_and_corr(forecasts["vol_pred"], correlation),
         ewma_cov=cov_from_vol_and_corr(ewma_volatility(prices), correlation),
         views=forecasts["ret_pred"] * MONTHS,
+        ic=ic,
+        skilled_views=skill_scaled_views(equilibrium_prior(lw_cov), forecasts["ret_pred"], forecasts["vol_pred"], ic),
         sample_mu=monthly.mean() * MONTHS,
         sample_cov=sample_cov(monthly, MONTHS),
     )
@@ -199,6 +224,7 @@ class Decision:
 Rule = Callable[[Snapshot], Decision]
 Strategic = Literal["lw", "ml"]
 Overlay = Literal["ml", "ewma", "none"]
+Views = Literal["skilled", "raw"]
 
 
 @dataclass(frozen=True)
@@ -220,16 +246,19 @@ class Strategy:
 
 
 def _harbour(target_vol: float, confidence: float = VIEW_CONFIDENCE, *, strategic: Strategic = "lw",
-             overlay: Overlay = "ml") -> Rule:
+             overlay: Overlay = "ml", views: Views = "skilled") -> Rule:
     """Harbour at one volatility budget, always built by ``construction.harbour_construction``.
 
-    The defaults are the product: Ledoit-Wolf strategic core and an ML volatility
-    overlay.  The ablations change one thing: ``strategic="ml"`` puts the ML
-    covariance into the core as well (the v1 design), ``overlay="ewma"`` drives the
-    overlay with RiskMetrics volatility, and ``overlay="none"`` keeps only the core.
+    The defaults are the product: Ledoit-Wolf strategic core, skill-scaled views and
+    an ML volatility overlay.  The ablations change one thing: ``strategic="ml"``
+    puts the ML covariance into the core as well (the v1 design), ``overlay="ewma"``
+    drives the overlay with RiskMetrics volatility, ``overlay="none"`` keeps only the
+    core, and ``views="raw"`` feeds the forecasts into Black-Litterman at face value
+    (the v1 and v2 designs).
     """
     def decide(s: Snapshot) -> Decision:
-        built = harbour_construction(s.lw_cov if strategic == "lw" else s.ml_cov, s.ml_cov, s.views,
+        built = harbour_construction(s.lw_cov if strategic == "lw" else s.ml_cov, s.ml_cov,
+                                     s.skilled_views if views == "skilled" else s.views,
                                      confidence, target_vol,
                                      overlay_vol_cov=s.ewma_cov if overlay == "ewma" else None)
         return Decision(built.core, 1.0) if overlay == "none" else Decision(built.weights, built.scale)
@@ -277,11 +306,11 @@ def _benchmarks() -> list[Strategy]:
 
 
 def _harbour_profiles() -> list[Strategy]:
-    """Harbour v2 for each of the five risk profiles: core, ML overlay and rebalancing band."""
+    """Harbour v3 for each of the five risk profiles: core with skill-scaled views, ML overlay and rebalancing band."""
     return [Strategy(f"robo_{p['level']}", f"Harbour {p['name']}", "robo", p["target_vol"],
-                     f"Harbour v2 with a {p['target_vol']:.0%} volatility budget: Ledoit-Wolf strategic core, "
-                     f"ML volatility overlay into short-term Treasuries and a {REBALANCE_BAND * 100:.0f}-point "
-                     "rebalancing band.",
+                     f"Harbour v3 with a {p['target_vol']:.0%} volatility budget: Ledoit-Wolf strategic core with "
+                     "skill-scaled ML views, ML volatility overlay into short-term Treasuries and a "
+                     f"{REBALANCE_BAND * 100:.0f}-point rebalancing band.",
                      _harbour(p["target_vol"]), REBALANCE_BAND, overlay=True) for p in PROFILES]
 
 
@@ -296,10 +325,15 @@ def _ablations() -> list[Strategy]:
     return [
         variant("abl_v1", "v1 design: ML covariance, no overlay, no band",
                 "The original design: ML covariance in both the equilibrium prior and the volatility "
-                "constraint, no overlay, full rebalancing every month.",
-                _harbour(budget, strategic="ml", overlay="none"), band=0.0, overlay=False),
+                "constraint, raw ML views, no overlay, full rebalancing every month.",
+                _harbour(budget, strategic="ml", overlay="none", views="raw"), band=0.0, overlay=False),
+        variant("abl_v2", "v2 design: raw ML views at face value",
+                "Harbour v2: the ML return forecasts enter Black-Litterman at face value instead of scaled "
+                "by their demonstrated skill; core, overlay and band as in v3.",
+                _harbour(budget, views="raw")),
         variant("abl_no_overlay", "No overlay (core only, with band)",
-                "Only the Ledoit-Wolf strategic core, with the rebalancing band: no risk overlay.",
+                "Only the Ledoit-Wolf strategic core with skill-scaled views and the rebalancing band: "
+                "no risk overlay.",
                 _harbour(budget, overlay="none"), overlay=False),
         variant("abl_ewma_overlay", "EWMA overlay instead of ML",
                 "The overlay is driven by RiskMetrics EWMA volatility instead of the ML forecast.",
@@ -311,7 +345,7 @@ def _ablations() -> list[Strategy]:
                 "The full Harbour portfolio, but rebalanced to target every month instead of using the band.",
                 _harbour(budget), band=0.0),
         variant("abl_conf_100", "Views at 100% confidence",
-                "Full confidence in the ML return views instead of 25%; overlay and band kept.",
+                "Full confidence in the skill-scaled ML return views instead of 25%; overlay and band kept.",
                 _harbour(budget, 1.0)),
     ]
 
@@ -529,6 +563,7 @@ class Backtest:
     end: pd.Timestamp
     cost_bps: float
     model_selection: list[dict]
+    view_skill: list[dict]
     solver_fallbacks: int
 
 
@@ -544,12 +579,12 @@ def _decide(strategy: Strategy, snapshot: Snapshot) -> tuple[Decision, int]:
 
 
 def build_targets(strategies: list[Strategy], dates: pd.DatetimeIndex, prices: pd.DataFrame,
-                  macro: pd.DataFrame, predictions: pd.DataFrame) -> Targets:
+                  macro: pd.DataFrame, predictions: pd.DataFrame, skill: pd.Series) -> Targets:
     """Every strategy's decision at every rebalance date, each made from that date's snapshot alone."""
     decisions: dict[str, dict[pd.Timestamp, Decision]] = {s.key: {} for s in strategies}
     fallbacks = 0
     for date in dates:
-        snapshot = snapshot_at(date, prices, macro, predictions)
+        snapshot = snapshot_at(date, prices, macro, predictions, skill)
         for strategy in strategies:
             decisions[strategy.key][date], count = _decide(strategy, snapshot)
             fallbacks += count
@@ -565,12 +600,13 @@ def run_backtest(prices: pd.DataFrame, macro: pd.DataFrame, nested: NestedPredic
     """Choose weights at every month-end from information available then, and simulate holding them."""
     strategies = build_strategies()
     dates, end = backtest_window(prices.index, nested.predictions)
-    targets = build_targets(strategies, dates, prices, macro, nested.predictions)
+    targets = build_targets(strategies, dates, prices, macro, nested.predictions, nested.skill)
     asset_returns = daily_returns(prices)
     simulations = {s.key: simulate(asset_returns, targets.weights[s.key], end, cost_bps, s.band)
                    for s in strategies}
+    view_skill = [{"from": month_label(d).strftime("%Y-%m-%d"), "ic": _skill_for(nested.skill, d)} for d in dates]
     return Backtest(strategies, targets.weights, targets.scales, simulations, risk_free_daily(macro),
-                    dates[0], end, cost_bps, nested.selection, targets.fallbacks)
+                    dates[0], end, cost_bps, nested.selection, view_skill, targets.fallbacks)
 
 
 # ----------------------------------------------------------------------------
@@ -644,6 +680,7 @@ def build_payload(bt: Backtest) -> dict:
         "strategies": entries,
         "risk_targeting": _risk_targeting(entries),
         "model_selection": bt.model_selection,
+        "view_skill": bt.view_skill,
     })
 
 
@@ -652,12 +689,12 @@ def _print_summary(payload: dict, bt: Backtest) -> None:
     print(f"\nHarbour backtest {payload['start']} to {payload['end']}: {n_rebalances} monthly rebalance dates, "
           f"cost {payload['cost_bps']} bps per unit traded, view confidence {payload['view_confidence']:.0%}, "
           f"band {payload['rebalance_band'] * 100:.0f} points\n")
-    print(f"{'Strategy':<22}{'CAGR':>8}{'Vol':>8}{'Sharpe':>8}{'Max DD':>9}{'Turnover':>10}{'Traded':>8}{'Overlay':>9}")
+    print(f"{'Strategy':<22}{'CAGR':>8}{'Vol':>8}{'Sharpe':>8}{'Sortino':>9}{'Max DD':>9}{'Turnover':>10}{'Traded':>8}{'Overlay':>9}")
     for entry in payload["strategies"]:
         m = entry["metrics"]
         traded = bt.simulations[entry["key"]].traded.mean()
         overlay = f"{entry['overlay_share']:>9.0%}" if "overlay_share" in entry else f"{'-':>9}"
-        print(f"{entry['key']:<22}{m['cagr']:>8.2%}{m['volatility']:>8.2%}{m['sharpe']:>8.2f}"
+        print(f"{entry['key']:<22}{m['cagr']:>8.2%}{m['volatility']:>8.2%}{m['sharpe']:>8.2f}{m['sortino']:>9.2f}"
               f"{m['max_drawdown']:>9.1%}{m['avg_turnover']:>10.1%}{traded:>8.0%}{overlay}")
     print(f"\n{'Profile':<30}{'Target vol':>11}{'Realised':>10}{'Ratio':>8}")
     for row in payload["risk_targeting"]:
@@ -665,6 +702,9 @@ def _print_summary(payload: dict, bt: Backtest) -> None:
     print("\nModel selection (from, volatility model, return model)")
     for item in payload["model_selection"]:
         print(f"  {item['from']}  {item['vol']:<14}{item['ret']}")
+    print("\nView skill (mean rank IC of the return model in force, known at each date), every 12th month")
+    for item in payload["view_skill"][::12]:
+        print(f"  {item['from']}  {item['ic']:>7.4f}")
     print(f"\nOptimiser fallbacks: {bt.solver_fallbacks}")
 
 

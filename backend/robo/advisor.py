@@ -13,10 +13,12 @@ needs:
      last three years of daily returns. It is shrunk toward a calm target, so
      the optimiser has less noise to exploit.
   3. Strategic core: work out the market-implied "equilibrium" returns from a
-     global reference portfolio, nudge them toward the machine-learning return
-     views by a small, stated confidence (Black-Litterman), and pick the weights
-     with the highest expected return inside the client's volatility budget
-     (Modern Portfolio Theory).
+     global reference portfolio, tilt them with the machine-learning return
+     forecasts, sized by the forecaster's demonstrated skill (Grinold and Kahn's
+     alpha = IC x volatility x score), blend the result in by a small, stated
+     confidence (Black-Litterman), and pick the weights with the highest
+     expected return inside the client's volatility budget (Modern Portfolio
+     Theory).
   4. Risk overlay: if the machine-learning volatility forecast says the core
      will be riskier than the budget, move part of the portfolio into
      short-term Treasuries. The budget is a ceiling; the portfolio never borrows
@@ -70,7 +72,7 @@ from .config import (
     TRADING_DAYS,
     VIEW_CONFIDENCE,
 )
-from .construction import Construction, harbour_construction
+from .construction import Construction, equilibrium_prior, harbour_construction, skill_scaled_views
 from .data import daily_returns, load_macro, load_meta, load_prices, risk_free_annual_latest
 from .optimizer import (
     cov_from_vol_and_corr,
@@ -161,6 +163,7 @@ class _ModelState:
     lw_cov: pd.DataFrame      # Ledoit-Wolf covariance of the last COV_LOOKBACK_DAYS daily returns
     ml_cov: pd.DataFrame      # machine-learning volatilities x the Ledoit-Wolf correlations
     risk_free: float          # latest annual 13-week T-bill yield
+    view_ic: float            # mean rank IC of the selected return model over its walk-forward: its demonstrated skill
 
 
 @dataclass
@@ -224,11 +227,22 @@ def _build_state(snapshot: _Snapshot) -> _ModelState:
 
     The machine-learning forecast is good at volatility, so it supplies the
     volatilities; the slow Ledoit-Wolf matrix supplies the correlations.
+
+    The skill that sizes the return views is the selected return model's mean
+    rank IC over the walk-forward the selection itself rests on: every
+    out-of-sample month whose outcome was known on the snapshot date.  It comes
+    from the same cached run that chose the model, so it always belongs to the
+    model in use and agrees with the ``ic_mean`` the model evaluation reports,
+    whereas a stored evaluation file could be older than a refreshed snapshot.
     """
-    predicted = forecast.forecast(snapshot.prices, snapshot.macro)
+    asof = snapshot.prices.index[-1]
+    panel = forecast.build_panel(snapshot.prices, snapshot.macro)
+    models = forecast.fit_models(panel, asof)
+    predicted = forecast.forecast(snapshot.prices, snapshot.macro, asof, models)
+    view_ic = forecast.return_model_ic(panel, asof, models.ret_key)
     lw_cov = _lw_covariance(snapshot.prices)
     ml_cov = cov_from_vol_and_corr(predicted["vol"], _correlation(lw_cov))
-    return _ModelState(snapshot, predicted, lw_cov, ml_cov, risk_free_annual_latest(snapshot.macro))
+    return _ModelState(snapshot, predicted, lw_cov, ml_cov, risk_free_annual_latest(snapshot.macro), view_ic)
 
 
 def _state() -> _ModelState:
@@ -327,16 +341,19 @@ def _round_weights(weights: pd.Series) -> pd.Series:
 
 
 def _holdings(
-    weights: pd.Series, core: pd.Series, built: Construction, state: _ModelState, amount: float
+    weights: pd.Series, core: pd.Series, built: Construction, views: pd.Series, state: _ModelState, amount: float
 ) -> list[dict]:
     """One row per ETF, largest weight first, with the evidence behind its weight.
 
     ``weight`` is the final weight and ``core_weight`` the weight before the
     risk overlay. ``prior_return`` is what the market portfolio implies,
-    ``ml_view`` is the machine-learning forecast and ``posterior_return`` is the
-    blend the core was built from. All three are total returns (risk-free rate
-    added back). ``risk_contribution`` is the share of the final portfolio's
-    forecast variance that the holding causes.
+    ``ml_view`` is the view handed to Black-Litterman (the prior plus the
+    skill-scaled machine-learning tilt) and ``posterior_return`` is the blend the
+    core was built from. All three are total returns (risk-free rate added
+    back). ``ml_alpha`` is the tilt itself, an annual return relative to the
+    prior: IC x volatility x score, so it is zero when the model has shown no skill.
+    ``risk_contribution`` is the share of the final portfolio's forecast
+    variance that the holding causes.
     """
     risk = risk_contributions(weights, state.ml_cov)
     rows = []
@@ -350,7 +367,8 @@ def _holdings(
             "core_weight": core[ticker],
             "amount": round(weights[ticker] * amount, 2),
             "prior_return": state.risk_free + built.prior[ticker],
-            "ml_view": state.risk_free + state.forecast["views"][ticker],
+            "ml_alpha": views[ticker] - built.prior[ticker],
+            "ml_view": state.risk_free + views[ticker],
             "posterior_return": state.risk_free + built.posterior[ticker],
             "ml_vol": state.forecast["vol"][ticker],
             "hist_vol": state.forecast["vol_hist"][ticker],
@@ -454,13 +472,17 @@ def _projection(amount: float, expected_return: float, volatility: float) -> dic
     return result
 
 
-def _method_notes(view_confidence: float) -> dict:
-    """Plain-English description of how the numbers were produced, with the settings used."""
+def _method_notes(view_confidence: float, view_ic: float) -> dict:
+    """Plain-English description of how the numbers were produced, with the settings used.
+
+    ``view_skill_ic`` is the demonstrated skill (mean rank IC) that sized the return views.
+    """
     years = COV_LOOKBACK_DAYS // TRADING_DAYS
     return {
         "covariance": f"Strategic core: Ledoit-Wolf ({years}y). Risk overlay: ML volatility x Ledoit-Wolf correlation",
-        "expected_returns": "Black-Litterman: equilibrium prior + ML views",
+        "expected_returns": "Black-Litterman: equilibrium prior + skill-scaled ML views (alpha = IC x volatility x score)",
         "view_confidence": view_confidence,
+        "view_skill_ic": view_ic,
         "tau": BL_TAU,
         "risk_aversion": RISK_AVERSION,
         "max_weight": MAX_WEIGHT,
@@ -486,7 +508,9 @@ def build_portfolio(
     ``target_vol`` (2% to 25% a year) overrides the target or, without a level,
     defines a custom one. ``view_confidence`` (0 to 1) sets how far the expected
     returns move from the market-implied prior toward the machine-learning
-    views: 0 ignores the views and 1 follows them almost completely.
+    views: 0 ignores the views and 1 follows them almost completely. The views
+    are the prior tilted by ``construction.skill_scaled_views``, so a return
+    model with no demonstrated skill leaves the prior untouched.
 
     The weights are built by ``construction.harbour_construction``: the highest
     expected-return mix that keeps the Ledoit-Wolf volatility within the target,
@@ -512,7 +536,10 @@ def build_portfolio(
     profile_level, profile_name, target = _resolve_profile(level, target_vol)
     state = _state()
 
-    built = harbour_construction(state.lw_cov, state.ml_cov, state.forecast["views"], view_confidence, target)
+    views = skill_scaled_views(
+        equilibrium_prior(state.lw_cov), state.forecast["views"] / MONTHS, state.forecast["vol"], state.view_ic
+    )
+    built = harbour_construction(state.lw_cov, state.ml_cov, views, view_confidence, target)
     weights, core = _round_weights(built.weights), _round_weights(built.core)
     total_returns = state.risk_free + built.posterior
     stats = portfolio_stats(weights, total_returns, state.ml_cov, state.risk_free)
@@ -529,14 +556,14 @@ def build_portfolio(
         "volatility": stats["volatility"],
         "sharpe": stats["sharpe"],
         "risk_free": state.risk_free,
-        "holdings": _holdings(weights, core, built, state, float(amount)),
+        "holdings": _holdings(weights, core, built, views, state, float(amount)),
         "by_class": _by_class(weights),
         "frontier": _frontier(built.posterior, state.lw_cov, state.risk_free),
         "profile_points": _profile_points(built.posterior, state.lw_cov, state.risk_free),
         "asset_points": _asset_points(built.posterior, state.lw_cov, state.risk_free),
         "projection": _projection(float(amount), stats["return"], stats["volatility"]),
         "overlay": _overlay_block(built, target),
-        "method": _method_notes(view_confidence),
+        "method": _method_notes(view_confidence, state.view_ic),
     })
 
 

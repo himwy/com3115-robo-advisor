@@ -332,6 +332,17 @@ fieldset {
   .nav__link {
     padding: 12px 0 10px;
   }
+}
+
+/* At about 390px all six links fit on one line; narrower than that the list scrolls inside its own box. */
+@media (max-width: 480px) {
+  .nav {
+    gap: 11px;
+  }
+
+  .nav__link {
+    font-size: 13px;
+  }
 
   .lead {
     font-size: 16px;

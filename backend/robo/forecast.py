@@ -605,10 +605,15 @@ class NestedPredictions:
     ``predictions`` has the layout of ``walk_forward_predictions``.  ``selection``
     lists ``{"from": "YYYY-MM-DD", "vol": key, "ret": key}``, one entry per refit,
     where ``from`` is the month-end label at which that choice starts to apply.
+    ``skill`` holds, for every month-end label in ``predictions``, the mean rank
+    IC of the return model in force at that label, measured on its out-of-sample
+    forecasts dated strictly before the label (see ``known_ic``).  It is the
+    demonstrated forecasting skill that sizes the return views of the backtest.
     """
 
     predictions: pd.DataFrame
     selection: list[dict]
+    skill: pd.Series
 
 
 def _history_scores(oos: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -644,6 +649,19 @@ def _nested_choice(qlike: pd.DataFrame, ic: pd.DataFrame, refit: pd.Timestamp,
     )
 
 
+def known_ic(monthly_ic: pd.Series, min_history: int = NESTED_MIN_HISTORY_MONTHS) -> pd.Series:
+    """The IC track record a forecaster has at each month-end: the mean IC of the months before it.
+
+    ``monthly_ic`` is one model's rank IC per month-end label, in date order.  The
+    result at label t averages the months strictly before t, whose outcomes had all
+    been realised by t, so it can be used to size a decision made at t without
+    look-ahead.  Until ``min_history`` such months exist the track record is too
+    short to mean anything and the result is 0, which switches the views off.
+    """
+    seen = monthly_ic.expanding()
+    return seen.mean().shift(1).where(seen.count().shift(1) >= min_history, 0.0)
+
+
 def walk_forward_predictions_nested(panel: pd.DataFrame, *, min_train_months: int = MIN_TRAIN_MONTHS,
                                     retrain_every_months: int = RETRAIN_EVERY_MONTHS,
                                     min_history_months: int = NESTED_MIN_HISTORY_MONTHS) -> NestedPredictions:
@@ -656,21 +674,23 @@ def walk_forward_predictions_nested(panel: pd.DataFrame, *, min_train_months: in
     known by T).  Until ``min_history_months`` of such history exist the
     theory-based defaults (HAR volatility, historical-mean returns) are used.
     This is nested model selection: an outer walk-forward over the choice of model
-    wrapped around the inner walk-forward that fits it.
+    wrapped around the inner walk-forward that fits it.  The IC track record of the
+    model in force at each month-end is returned alongside (``skill``).
     """
     oos = _walk_forward(panel, min_train_months, retrain_every_months).oos
     months = panel.index.get_level_values("date").unique().sort_values()
     qlike, ic = _history_scores(oos)
     dates = oos.index.get_level_values("date")
-    pieces, selection = [], []
+    pieces, selection, skill = [], [], []
     for first, last in _blocks(len(months), min_train_months, retrain_every_months):
         refit = months[first]
         chosen = _nested_choice(qlike, ic, refit, min_history_months)
         block = oos[(dates >= refit) & (dates <= months[last])]
         pieces.append(pd.DataFrame({"vol_pred": block[f"vol_{chosen['vol']}"],
                                     "ret_pred": block[f"ret_{chosen['ret']}"]}))
+        skill.append(known_ic(ic[chosen["ret"]], min_history_months).loc[block.index.get_level_values("date").unique()])
         selection.append({"from": refit.strftime("%Y-%m-%d"), **chosen})
-    return NestedPredictions(pd.concat(pieces), selection)
+    return NestedPredictions(pd.concat(pieces), selection, pd.concat(skill).rename("ic"))
 
 
 # ----------------------------------------------------------------------------
@@ -819,6 +839,22 @@ def fit_models(panel: pd.DataFrame, asof: pd.Timestamp, selected: dict[str, str]
         vol_predict=VOL_CANDIDATES[selected["vol"]].fit(train),
         ret_predict=RET_CANDIDATES[selected["ret"]].fit(train),
     )
+
+
+def return_model_ic(panel: pd.DataFrame, asof: pd.Timestamp, key: str) -> float:
+    """Mean monthly rank IC of return model ``key`` over the walk-forward knowable at ``asof``.
+
+    This is the live counterpart of ``known_ic``: the demonstrated skill of the
+    return forecaster behind today's views, measured on every out-of-sample month
+    whose outcome had been realised by ``asof``.  It is the ``ic_mean`` that
+    ``python -m robo.forecast`` reports for the model, and it reuses the cached
+    walk-forward that selected the model, so it costs nothing extra.
+    """
+    result = _walk_forward(_target_ended(panel, pd.Timestamp(asof)), MIN_TRAIN_MONTHS, RETRAIN_EVERY_MONTHS)
+    by_key = {row["key"]: row["ic_mean"] for row in result.ret_rows}
+    if key not in by_key:
+        raise KeyError(f"Unknown return model {key!r}; the candidates are {sorted(by_key)}.")
+    return float(by_key[key])
 
 
 def forecast(prices: pd.DataFrame, macro: pd.DataFrame, asof: pd.Timestamp | None = None,

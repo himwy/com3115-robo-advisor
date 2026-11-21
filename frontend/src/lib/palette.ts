@@ -2,8 +2,9 @@
  * Colours used inside charts.
  *
  * Colour carries meaning here and nothing else: Harbour portfolios are drawn in
- * one muted ink blue, benchmarks in greys, losses in muted red. Asset classes
- * and price lines use low-chroma tones so that no series shouts.
+ * blues, benchmarks in greys, the ablation variants in their own muted tones and
+ * dash patterns, losses in muted red. Asset classes and price lines use
+ * low-chroma tones so that no series shouts.
  */
 
 export const INK = "#1F6C9F";
@@ -32,7 +33,7 @@ export interface LineStyle {
   dash?: string;
 }
 
-/** Line styles for backtest strategies: blue family for Harbour, greys for benchmarks. */
+/** Line styles for backtest strategies: blue family for the Harbour profiles, greys for benchmarks, one muted tone each for the ablations. */
 const STRATEGY_STYLES: Record<string, LineStyle> = {
   robo_1: { color: "#8DB7D3" },
   robo_2: { color: "#5B93BA" },
@@ -43,10 +44,13 @@ const STRATEGY_STYLES: Record<string, LineStyle> = {
   sixty_forty: { color: "#2F3437" },
   max_sharpe_sample: { color: "#8A8884", dash: "6 3" },
   min_variance: { color: "#5E5D5A", dash: "2 3" },
-  abl_no_ml: { color: "#5B93BA", dash: "6 3" },
-  abl_vol_only: { color: "#3F7FA6", dash: "2 3" },
-  abl_conf_50: { color: "#2C6A91", dash: "9 3" },
-  abl_conf_100: { color: "#17527A", dash: "1 3 6 3" },
+  abl_v1: { color: "#B08D57", dash: "6 3" },
+  abl_v2: { color: "#8A7F6B", dash: "2 3" },
+  abl_no_overlay: { color: "#4F8A8B", dash: "9 3" },
+  abl_ewma_overlay: { color: "#6E8B74", dash: "1 3 6 3" },
+  abl_no_views: { color: "#5B93BA", dash: "6 3 1 3" },
+  abl_no_band: { color: "#3B5A74", dash: "3 3" },
+  abl_conf_100: { color: "#17527A", dash: "12 3" },
 };
 const STRATEGY_FALLBACK: LineStyle = { color: "#B5B2A8" };
 

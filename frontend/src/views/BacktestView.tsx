@@ -9,7 +9,8 @@ import { PageHead, Panel } from "../components/Primitives";
 import { useRemote } from "../hooks/useRemote";
 import { multipleTick, pct, toTime } from "../lib/format";
 import { LOSS_LINE, strategyStyle } from "../lib/palette";
-import { AblationPanel, GROUP_LABELS, MetricsPanel, ModelChoicePanel, RiskTargetPanel } from "./backtest/BacktestTables";
+import { GROUP_LABELS, MetricsPanel, ModelChoicePanel, RiskTargetPanel, StrategyPanel } from "./backtest/BacktestTables";
+import { DesignStoryPanel, IngredientsPanel, SkillPanel } from "./backtest/DesignPanels";
 
 const DEFAULT_SELECTION = ["robo_3", "sixty_forty", "equal_weight"];
 const GROUPS: StrategyGroup[] = ["robo", "benchmark", "ablation"];
@@ -56,7 +57,7 @@ function BacktestBody({ data }: { data: BacktestResponse }) {
     <div className="stack">
       <Panel
         title="Growth of HK$1"
-        note={`${data.start} to ${data.end}, rebalanced monthly, after ${data.cost_bps} basis points of cost on every unit traded.`}
+        note={`${data.start} to ${data.end}, checked monthly, after ${data.cost_bps} basis points of cost on every unit traded. Harbour trades only when a holding is more than ${Math.round(data.rebalance_band * 100)} percentage points from its target; the benchmarks trade fully every month.`}
         actions={
           <Segmented
             name="axis-scale"
@@ -132,8 +133,11 @@ function BacktestBody({ data }: { data: BacktestResponse }) {
       </Panel>
 
       <MetricsPanel strategies={data.strategies} />
+      <StrategyPanel strategies={data.strategies} />
       <RiskTargetPanel data={data} />
-      <AblationPanel data={data} />
+      <DesignStoryPanel data={data} />
+      <IngredientsPanel data={data} />
+      <SkillPanel path={data.view_skill} />
       <ModelChoicePanel choices={data.model_selection} />
     </div>
   );

@@ -286,8 +286,9 @@ function ReturnsPanel({ data }: { data: ModelResponse }) {
           50% is what guessing gives.
         </p>
         <p>
-          Because return forecasts are weak, they enter the portfolio only through Black-Litterman, at the weight set on the Portfolio page. They nudge the market-implied
-          returns rather than replace them.
+          Because return forecasts are weak, they enter the portfolio only through Black-Litterman. Each forecast is first cut down to a tilt in proportion to the model&apos;s
+          measured rank correlation (IC), and the result is blended with the market-implied returns at the weight set on the Portfolio page. They nudge the market-implied returns
+          rather than replace them.
         </p>
       </div>
     </Panel>

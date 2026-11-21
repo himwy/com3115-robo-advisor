@@ -23,9 +23,11 @@ import pytest
 from robo import advisor
 from robo.config import (
     BL_TAU,
+    CACHE_DIR,
     COV_LOOKBACK_DAYS,
     MAX_WEIGHT,
     MODEL_VERSION,
+    MONTHS,
     OVERLAY_ASSET,
     PROJECTION_YEARS,
     REBALANCE_BAND,
@@ -34,7 +36,7 @@ from robo.config import (
     TRADING_DAYS,
     VIEW_CONFIDENCE,
 )
-from robo.construction import Construction, harbour_construction
+from robo.construction import Construction, equilibrium_prior, harbour_construction, skill_scaled_views
 from robo.optimizer import ledoit_wolf_cov, portfolio_stats
 from robo.risk_profile import PROFILES, QUESTIONS, score_answers
 
@@ -79,6 +81,18 @@ def state() -> advisor._ModelState:
 def _series(portfolio: dict, field: str) -> pd.Series:
     """One holding field as a Series in universe order."""
     return pd.Series({h["ticker"]: h[field] for h in portfolio["holdings"]})[list(TICKERS)]
+
+
+def _with_skill(monkeypatch: pytest.MonkeyPatch, state: advisor._ModelState, ic: float) -> None:
+    """Make the advisor believe the selected return model has the given demonstrated skill (mean rank IC)."""
+    monkeypatch.setattr(advisor, "_state", lambda: dataclasses.replace(state, view_ic=ic))
+
+
+def _skilled_views(state: advisor._ModelState) -> pd.Series:
+    """The views the advisor must feed to Black-Litterman: the prior tilted in proportion to skill."""
+    return skill_scaled_views(
+        equilibrium_prior(state.lw_cov), state.forecast["views"] / MONTHS, state.forecast["vol"], state.view_ic
+    )
 
 
 def _with_forecast_covariance(monkeypatch: pytest.MonkeyPatch, state: advisor._ModelState, factor: float) -> None:
@@ -221,7 +235,7 @@ def test_the_forecast_volatility_is_reported_next_to_the_trailing_one(balanced, 
 # --------------------------------------------------------------------------
 
 def test_weights_equal_the_shared_construction_run_on_the_cached_state(balanced, state):
-    built = harbour_construction(state.lw_cov, state.ml_cov, state.forecast["views"], VIEW_CONFIDENCE, 0.10)
+    built = harbour_construction(state.lw_cov, state.ml_cov, _skilled_views(state), VIEW_CONFIDENCE, 0.10)
     assert np.allclose(_series(balanced, "weight"), built.weights[list(TICKERS)], atol=2e-6)
     assert np.allclose(_series(balanced, "core_weight"), built.core[list(TICKERS)], atol=2e-6)
     assert balanced["overlay"]["scale"] == pytest.approx(built.scale, abs=1e-6)
@@ -243,7 +257,8 @@ def test_build_portfolio_calls_harbour_construction_once_with_the_two_covariance
     advisor.build_portfolio(level=2, view_confidence=0.4)
     assert len(calls) == 1
     lw_cov, ml_cov, views, confidence, target = calls[0]
-    assert lw_cov is current.lw_cov and ml_cov is current.ml_cov and views is current.forecast["views"]
+    assert lw_cov is current.lw_cov and ml_cov is current.ml_cov
+    pd.testing.assert_series_equal(views, _skilled_views(current), rtol=0, atol=0)
     assert (confidence, target) == (0.4, 0.07)
 
 
@@ -366,9 +381,10 @@ def test_the_prior_does_not_depend_on_the_machine_learning_views():
 
 def test_method_notes_describe_the_settings_used():
     method = advisor.build_portfolio(level=3, view_confidence=0.4)["method"]
+    assert method.pop("view_skill_ic") == pytest.approx(advisor._state().view_ic, abs=1e-6)
     assert method == {
         "covariance": "Strategic core: Ledoit-Wolf (3y). Risk overlay: ML volatility x Ledoit-Wolf correlation",
-        "expected_returns": "Black-Litterman: equilibrium prior + ML views",
+        "expected_returns": "Black-Litterman: equilibrium prior + skill-scaled ML views (alpha = IC x volatility x score)",
         "view_confidence": 0.4,
         "tau": BL_TAU,
         "risk_aversion": RISK_AVERSION,
@@ -376,6 +392,78 @@ def test_method_notes_describe_the_settings_used():
         "rebalance_band": REBALANCE_BAND,
         "model_version": MODEL_VERSION,
     }
+
+
+# --------------------------------------------------------------------------
+# Skill-scaled views
+# --------------------------------------------------------------------------
+
+def test_every_holding_carries_the_skill_scaled_tilt_and_the_view_is_the_prior_plus_it(balanced, state):
+    prior = equilibrium_prior(state.lw_cov)
+    expected_alpha = _skilled_views(state) - prior
+    assert np.allclose(_series(balanced, "ml_alpha"), expected_alpha[list(TICKERS)], atol=1e-6)
+    assert np.allclose(_series(balanced, "ml_view"), _series(balanced, "prior_return") + _series(balanced, "ml_alpha"),
+                       atol=2e-6)
+    assert np.allclose(_series(balanced, "ml_view"), state.risk_free + prior + expected_alpha, atol=1e-6)
+    assert _series(balanced, "ml_alpha").abs().max() > 0.0        # the live model has skill, so the views do say something
+
+
+def test_the_tilt_is_skill_times_forecast_volatility_times_a_clipped_standardised_score(balanced, state):
+    ic = balanced["method"]["view_skill_ic"]
+    assert ic > 0.0
+    z = _series(balanced, "ml_alpha") / (ic * _series(balanced, "ml_vol"))
+    assert z.abs().max() <= 3.0 + 1e-3
+    score = state.forecast["views"] / state.forecast["vol"]
+    assert list(z.sort_values().index) == list(score[list(TICKERS)].sort_values().index)
+
+
+def test_the_tilt_is_small_next_to_the_raw_forecast_it_replaces(balanced, state):
+    raw = state.forecast["views"][list(TICKERS)]
+    prior = _series(balanced, "prior_return") - state.risk_free
+    assert _series(balanced, "ml_alpha").abs().mean() < (raw - prior).abs().mean() / 2.0
+
+
+def test_the_method_reports_the_skill_that_sized_the_views(balanced, state):
+    method = balanced["method"]
+    assert method["view_skill_ic"] == pytest.approx(state.view_ic, abs=1e-6)
+    assert 0.0 < method["view_skill_ic"] < 0.5
+    assert "skill-scaled" in method["expected_returns"] and "IC x volatility x score" in method["expected_returns"]
+
+
+def test_the_skill_is_the_selected_return_models_ic_in_the_model_evaluation(balanced, state):
+    path = CACHE_DIR / "model_eval.json"
+    if not path.exists():
+        pytest.skip("run python -m robo.forecast to create data/cache/model_eval.json")
+    models = json.loads(path.read_text(encoding="utf-8"))["returns"]["models"]
+    reported = {m["key"]: m["ic_mean"] for m in models}[state.forecast["selected"]["ret"]]
+    assert balanced["method"]["view_skill_ic"] == pytest.approx(reported, abs=2e-6)
+
+
+@pytest.mark.parametrize("ic", [0.0, -0.03])
+def test_a_return_model_without_skill_leaves_the_equilibrium_returns_untouched(monkeypatch, state, ic):
+    _with_skill(monkeypatch, state, ic)
+    portfolio = advisor.build_portfolio(level=3)
+    assert portfolio["method"]["view_skill_ic"] == ic
+    for holding in portfolio["holdings"]:
+        assert holding["ml_alpha"] == 0.0
+        assert holding["ml_view"] == pytest.approx(holding["prior_return"], abs=1e-6)
+        assert holding["posterior_return"] == pytest.approx(holding["prior_return"], abs=1e-6)
+
+
+def test_twice_the_skill_means_twice_the_tilt(monkeypatch, state):
+    tilts = []
+    for ic in (0.04, 0.08):
+        _with_skill(monkeypatch, state, ic)
+        tilts.append(_series(advisor.build_portfolio(level=3), "ml_alpha"))
+    assert np.allclose(tilts[1], 2.0 * tilts[0], atol=2e-6)
+
+
+def test_no_confidence_means_no_effect_of_the_views_however_skilled_the_model(monkeypatch, state):
+    _with_skill(monkeypatch, state, 0.30)
+    portfolio = advisor.build_portfolio(level=3, view_confidence=0.0)
+    for holding in portfolio["holdings"]:
+        assert holding["posterior_return"] == pytest.approx(holding["prior_return"], abs=1e-6)
+    assert _series(portfolio, "ml_alpha").abs().max() > 0.0     # the tilt is still reported, it is just not used
 
 
 # --------------------------------------------------------------------------

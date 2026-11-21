@@ -2,7 +2,6 @@ import type { BacktestResponse, ModelChoice, Strategy, StrategyGroup, StrategyMe
 import { Panel, TableWrap, ThinBar } from "../../components/Primitives";
 import { dec, pct, tone } from "../../lib/format";
 import { modelName } from "../../lib/models";
-import { summariseAblations } from "./ablation";
 
 export const GROUP_LABELS: Record<StrategyGroup, string> = {
   benchmark: "Benchmarks",
@@ -89,6 +88,61 @@ export function MetricsPanel({ strategies }: { strategies: Strategy[] }) {
   );
 }
 
+/**
+ * What each strategy is, in the words the backtest records, and how often the risk overlay stepped in.
+ *
+ * "Overlay active" is the share of monthly rebalances at which the machine-learning
+ * volatility forecast was above the strategy's budget, so part of the portfolio
+ * was held in short-term Treasuries. "Core kept" is the average share of the
+ * strategic mix that stayed invested.
+ */
+export function StrategyPanel({ strategies }: { strategies: Strategy[] }) {
+  return (
+    <Panel
+      title="How each strategy is built"
+      note="Strategies with a risk overlay move part of the portfolio into short-term Treasuries when the forecast volatility is above their budget."
+    >
+      <TableWrap label="Strategy descriptions and overlay use. This table scrolls sideways on narrow screens.">
+        <table className="table table--strategies">
+          <thead>
+            <tr>
+              <th scope="col">Strategy</th>
+              <th scope="col">How it is built</th>
+              <th scope="col" className="num-col">
+                Overlay active
+              </th>
+              <th scope="col" className="num-col">
+                Core kept, on average
+              </th>
+            </tr>
+          </thead>
+          {GROUP_ORDER.map((group) => {
+            const members = strategies.filter((s) => s.group === group);
+            if (members.length === 0) return null;
+            return (
+              <tbody key={group}>
+                <tr className="group-row">
+                  <th colSpan={4} scope="rowgroup">
+                    {GROUP_LABELS[group]}
+                  </th>
+                </tr>
+                {members.map((s) => (
+                  <tr key={s.key}>
+                    <th scope="row">{s.label}</th>
+                    <td className="description-cell">{s.description}</td>
+                    <td className="num-col num">{s.overlay_share === undefined ? "none" : pct(s.overlay_share, 0)}</td>
+                    <td className="num-col num">{s.avg_scale === undefined ? "none" : pct(s.avg_scale, 0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            );
+          })}
+        </table>
+      </TableWrap>
+    </Panel>
+  );
+}
+
 /** Share of target volatility within which a profile counts as having hit its target. */
 const TARGET_TOLERANCE = 0.2;
 
@@ -153,49 +207,6 @@ export function RiskTargetPanel({ data }: { data: BacktestResponse }) {
   );
 }
 
-/** What switching each ingredient off does to the Balanced profile, with sentences computed from the data. */
-export function AblationPanel({ data }: { data: BacktestResponse }) {
-  const summary = summariseAblations(data.strategies, data.view_confidence);
-  if (!summary) return null;
-  return (
-    <Panel title="What the ablations show" note="Balanced profile with one ingredient removed at a time.">
-      <TableWrap label="Ablation results. This table scrolls sideways on narrow screens.">
-        <table className="table">
-          <thead>
-            <tr>
-              <th scope="col">Variant</th>
-              <th scope="col" className="num-col">
-                Sharpe
-              </th>
-              <th scope="col" className="num-col">
-                CAGR
-              </th>
-              <th scope="col" className="num-col">
-                Max drawdown
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {summary.rows.map((row) => (
-              <tr key={row.key}>
-                <th scope="row">{row.label}</th>
-                <td className="num-col num">{dec(row.sharpe)}</td>
-                <td className="num-col num">{pct(row.cagr)}</td>
-                <td className="num-col num">{pct(row.maxDrawdown)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </TableWrap>
-      <ul className="plain-list plain-list--spaced panel__foot">
-        {summary.sentences.map((sentence) => (
-          <li key={sentence}>{sentence}</li>
-        ))}
-      </ul>
-    </Panel>
-  );
-}
-
 /** "1 time", "2 times", with the number in the monospace face. */
 function Times({ count }: { count: number }) {
   return (
@@ -218,8 +229,8 @@ function countChanges(choices: ModelChoice[], pick: (choice: ModelChoice) => str
  * the backtest refits once a year and picks only from forecasts made before
  * that date. Listing the choices lets a reader see how stable they were.
  */
-export function ModelChoicePanel({ choices }: { choices: ModelChoice[] | undefined }) {
-  if (!choices || choices.length === 0) return null;
+export function ModelChoicePanel({ choices }: { choices: ModelChoice[] }) {
+  if (choices.length === 0) return null;
   return (
     <Panel
       title="Which models the backtest used"

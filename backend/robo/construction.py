@@ -30,6 +30,14 @@ v2 gives each estimate the job it is good at.
    some holding has drifted far from its target.  Transaction-cost theory
    (Constantinides, 1986) says the best policy has a no-trade region around the
    target; a five-point threshold is the common practitioner rule (Masters, 2003).
+
+v3 changes what the machine-learning return forecasts are allowed to say.  v2 fed
+them into Black-Litterman at face value, although the return model has no
+out-of-sample edge over the historical mean in squared error; the views dwarfed
+the equilibrium prior, the optimiser jumped between corners again and the
+no-views variant beat the product.  ``skill_scaled_views`` keeps what the model
+has shown it can do, a modest ranking of the assets, and sizes the tilt by that
+demonstrated skill (Grinold and Kahn, 2000).
 """
 from __future__ import annotations
 
@@ -38,8 +46,11 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .config import OVERLAY_ASSET, REBALANCE_BAND, REFERENCE_WEIGHTS, RISK_AVERSION
+from .config import MONTHS, OVERLAY_ASSET, REBALANCE_BAND, REFERENCE_WEIGHTS, RISK_AVERSION
 from .optimizer import black_litterman, implied_equilibrium_returns, max_return_for_vol
+
+_EPS = 1e-12            # below this a standard deviation counts as zero
+VIEW_SCORE_CLIP = 3.0   # a signal more than three standard deviations out is treated as three
 
 
 @dataclass(frozen=True)
@@ -62,6 +73,71 @@ class Construction:
     posterior: pd.Series
     core_forecast_vol: float
     scale: float
+
+
+def equilibrium_prior(cov: pd.DataFrame) -> pd.Series:
+    """Equilibrium excess returns implied by the global reference portfolio: pi = delta x C x w_ref.
+
+    If the reference portfolio is what the whole market holds, these are the
+    returns that make holding it optimal for an investor with risk aversion delta
+    (He and Litterman, 1999).  They are the neutral starting point of
+    Black-Litterman: with no views the portfolio is simply the market.
+    """
+    reference = pd.Series(REFERENCE_WEIGHTS).reindex(cov.index)
+    return implied_equilibrium_returns(cov, reference, RISK_AVERSION)
+
+
+def skill_scaled_views(prior: pd.Series, ret_pred: pd.Series, vol: pd.Series, ic: float) -> pd.Series:
+    """Turn raw return forecasts into expected returns tilted in proportion to demonstrated skill.
+
+    The rule is Grinold and Kahn's "alpha = IC x volatility x score" (Active
+    Portfolio Management, 2nd ed., 2000).  The information coefficient IC is the
+    correlation between forecasts and the outcomes that followed, a track record
+    of how much the forecaster knows; the score is the forecast expressed as a
+    standardised signal (mean 0, standard deviation 1 across assets); volatility
+    puts the result back into units of return.  A forecaster with an IC of 0.05
+    therefore moves an asset's expected return by only five percent of its
+    volatility for each standard deviation of signal, however large its raw
+    forecast looks.
+
+    Why not use the raw forecasts?  Twelve times a monthly prediction is an
+    expected return only if the forecast is unbiased and its size is meaningful.
+    A model whose out-of-sample R^2 against the historical mean is negative has
+    shown the opposite: in squared error its forecasts are further from what
+    happened than the plain historical average.  Its magnitudes carry no usable
+    information, and at face value they dwarf the equilibrium prior (5.9% a year
+    on average against 2.0% in the v2 backtest), so Black-Litterman is told to
+    believe noise and the optimiser jumps between corner solutions.  A weak rank
+    correlation can still be real, so the ranking is kept and the magnitude is
+    set by the IC instead.
+
+    * ``prior``: equilibrium excess returns (annual), the neutral starting point.
+    * ``ret_pred``: the model's monthly excess-return forecasts.
+    * ``vol``: annual volatility forecasts, used both to standardise the signal
+      (a 1% monthly forecast means more for a bond fund than for an
+      emerging-market fund) and to size the tilt.
+    * ``ic``: demonstrated mean rank IC of the forecaster.  Zero or negative skill
+      earns no tilt: the views then equal the prior.
+
+    The score is 12 x ret_pred / vol, standardised across assets (population
+    standard deviation) and clipped to +/- ``VIEW_SCORE_CLIP`` so that one extreme
+    forecast cannot dominate.  If every asset has the same score there is no
+    ranking and again no tilt.  Returns ``prior + alpha``: annual excess returns
+    ready for ``black_litterman``.
+    """
+    if not np.isfinite(ic):
+        raise ValueError("The information coefficient must be a finite number.")
+    tickers = prior.index
+    prediction, risk = ret_pred.reindex(tickers), vol.reindex(tickers)
+    if not (np.isfinite(prediction).all() and np.isfinite(risk).all() and (risk > 0.0).all()):
+        raise ValueError("Every asset needs a finite return forecast and a positive, finite volatility forecast.")
+    score = MONTHS * prediction / risk
+    spread = float(score.std(ddof=0))
+    if spread > _EPS:
+        z = ((score - score.mean()) / spread).clip(-VIEW_SCORE_CLIP, VIEW_SCORE_CLIP)
+    else:
+        z = pd.Series(0.0, index=tickers)
+    return prior + max(float(ic), 0.0) * risk * z
 
 
 def _volatility(weights: np.ndarray, cov: np.ndarray) -> float:
@@ -122,7 +198,8 @@ def harbour_construction(lw_cov: pd.DataFrame, ml_cov: pd.DataFrame, views: pd.S
     * ``ml_cov``: covariance with machine-learning volatility forecasts; it drives
       the overlay unless ``overlay_vol_cov`` replaces it (the backtest swaps in an
       EWMA covariance to test whether the ML forecast beats the simple baseline).
-    * ``views``: annualised excess-return views, one per asset.
+    * ``views``: annualised excess-return views, one per asset (``skill_scaled_views``
+      builds them from the raw forecasts; the v1 and v2 ablations pass raw ones).
     * ``confidence``: Black-Litterman confidence in the views, from 0 (ignore them)
       to 1 (follow them almost fully).
     * ``target_vol``: the client's annual volatility budget, which acts as a ceiling.
@@ -138,8 +215,7 @@ def harbour_construction(lw_cov: pd.DataFrame, ml_cov: pd.DataFrame, views: pd.S
         raise ValueError("The target volatility must be a positive, finite number.")
     if OVERLAY_ASSET not in lw_cov.index:
         raise ValueError(f"The overlay asset {OVERLAY_ASSET} is not in the covariance matrix.")
-    reference = pd.Series(REFERENCE_WEIGHTS).reindex(lw_cov.index)
-    prior = implied_equilibrium_returns(lw_cov, reference, RISK_AVERSION)
+    prior = equilibrium_prior(lw_cov)
     posterior = black_litterman(prior, lw_cov, views, confidence)
     core = max_return_for_vol(posterior, lw_cov, target_vol)
     risk_cov = (ml_cov if overlay_vol_cov is None else overlay_vol_cov).loc[core.index, core.index]

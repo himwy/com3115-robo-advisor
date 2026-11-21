@@ -486,6 +486,67 @@
   line-height: 1.35;
 }
 
+.table--strategies,
+.table--story {
+  min-width: 820px;
+}
+
+.table--strategies th,
+.table--strategies td,
+.table--story th,
+.table--story td {
+  vertical-align: top;
+}
+
+.table--strategies tbody th {
+  width: 210px;
+  padding-right: 20px;
+  line-height: 1.35;
+}
+
+.description-cell {
+  padding-right: 24px;
+  color: var(--muted-strong);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.table--story tbody th {
+  width: 360px;
+  padding-right: 24px;
+}
+
+.cell-title {
+  display: block;
+}
+
+.cell-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted-strong);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+.table .is-focus th,
+.table .is-focus td {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.split {
+  margin-top: 32px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line);
+}
+
+.split__title {
+  margin-bottom: 16px;
+  font-size: 21px;
+  letter-spacing: -0.02em;
+}
+
 .table .group-row th {
   padding: 22px 0 8px;
   color: var(--muted-strong);
@@ -733,4 +794,8 @@
   .chip-group__label {
     min-width: 100%;
   }
+}
+
+.table .muted-cell {
+  color: var(--muted-strong);
 }

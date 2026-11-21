@@ -12,7 +12,8 @@ Typical use inside a notebook::
     style.apply()
     fig, ax = plt.subplots()
     ...
-    style.headline(fig, "Correlations rise in crises", "Average pairwise correlation, daily returns")
+    ax.set_title("Average pairwise correlation, daily returns")
+    style.headline(fig, "Correlations rise in crises")
     style.save(fig, "eda_correlation_crisis")
 
 ``save`` writes a 160 dpi PNG into ``docs/figures``; ``publish_findings`` hands the
@@ -20,7 +21,7 @@ numbers quoted in a notebook's text back to ``build_notebooks.py``.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 
 import matplotlib as mpl
@@ -52,7 +53,7 @@ CLASS_COLOURS = {
     "Equity": INK,
     "Real estate": "#8DB3CF",
     "Bonds": GREY,
-    "Cash-like": "#BDBCB9",
+    "Cash-like": "#A3B899",
     "Commodities": "#B8892B",
 }
 
@@ -200,11 +201,36 @@ def label_line_ends(ax: Axes, x_end: pd.Timestamp, labels: Mapping[str, tuple[fl
         ax.text(x_text, y_text, text, color=colour, va="center", ha="left", fontsize=8)
 
 
-def annotate_point(ax: Axes, xy: tuple, text: str, offset: tuple[float, float] = (0, 12),
-                   colour: str = CHARCOAL) -> None:
-    """A small annotation with a hairline leader, for calling out one event on a chart."""
-    ax.annotate(text, xy=xy, xytext=offset, textcoords="offset points", fontsize=8, color=colour,
-                ha="center", arrowprops={"arrowstyle": "-", "color": GREY, "lw": 0.6})
+def _is_dark(colour: str) -> bool:
+    """True if white text is more readable than charcoal text on this background colour."""
+    red, green, blue = mpl.colors.to_rgb(colour)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue < 0.45
+
+
+def stack_weights(ax: Axes, table: pd.DataFrame, label_min: float = 0.06, shown_min: float = 0.005) -> list[str]:
+    """Horizontal stacked bars of portfolio weights: one bar per row of ``table``, one column per ticker.
+
+    Every ETF keeps its own colour (a tint of its asset class) across all charts.  A bar segment
+    wider than ``label_min`` carries its ticker; ETFs that never exceed ``shown_min`` are left out.
+    Returns the tickers drawn, in stacking order, so the caller can add a legend.
+    """
+    shown = [ticker for ticker in table.columns if table[ticker].max() > shown_min]
+    left = np.zeros(len(table))
+    for ticker in shown:
+        widths = table[ticker].to_numpy(dtype=float)
+        colour = ASSET_COLOURS[ticker]
+        ax.barh(range(len(table)), widths, left=left, color=colour, edgecolor="white", linewidth=0.6, height=0.62, label=ticker)
+        for row, (start, width) in enumerate(zip(left, widths)):
+            if width >= label_min:
+                ax.text(start + width / 2, row, ticker, ha="center", va="center", fontsize=8,
+                        color="white" if _is_dark(colour) else CHARCOAL)
+        left += widths
+    ax.set_yticks(range(len(table)), list(table.index), fontsize=8.5)
+    ax.invert_yaxis()
+    percent_axis(ax, axis="x")
+    ax.set_xlim(0, 1)
+    ax.grid(axis="y", visible=False)
+    return shown
 
 
 def table_style(frame: pd.DataFrame, formats: Mapping[str, str] | str | None = None):
@@ -232,20 +258,3 @@ def publish_findings(findings: Mapping[str, float | int | str]) -> None:
     display(table)
     display({FINDINGS_MIME: {k: (float(v) if isinstance(v, (int, float, np.floating, np.integer)) else str(v))
                              for k, v in findings.items()}}, raw=True)
-
-
-def quantile_band(values: Iterable[float], low: float = 0.05, high: float = 0.95) -> tuple[float, float]:
-    """The ``low`` and ``high`` quantiles of a sample, for drawing a range."""
-    array = np.asarray(list(values), dtype=float)
-    return float(np.quantile(array, low)), float(np.quantile(array, high))
-
-
-def small_multiples(n_panels: int, n_cols: int, panel_size: tuple[float, float] = (3.4, 2.6),
-                    sharey: bool = False) -> tuple[Figure, Sequence[Axes]]:
-    """A grid of equally sized axes with unused panels hidden; returns the figure and a flat list of axes."""
-    n_rows = int(np.ceil(n_panels / n_cols))
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(panel_size[0] * n_cols, panel_size[1] * n_rows), sharey=sharey)
-    flat = list(np.atleast_1d(axes).ravel())
-    for ax in flat[n_panels:]:
-        ax.set_visible(False)
-    return fig, flat[:n_panels]

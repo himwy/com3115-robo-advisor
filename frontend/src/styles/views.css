@@ -282,11 +282,14 @@
 /* ---------- Disclosures ---------- */
 
 .prose {
-  max-width: 720px;
   margin-top: 8px;
 }
 
+/* Each section reads as a heading in the left margin and the text beside it, so the page is not one long narrow column. */
 .prose__section {
+  display: grid;
+  grid-template-columns: minmax(0, 250px) minmax(0, 720px);
+  gap: 14px 56px;
   padding-top: 36px;
   margin-top: 36px;
   border-top: 1px solid var(--line);
@@ -297,9 +300,13 @@
 }
 
 .prose__title {
-  margin-bottom: 14px;
-  font-size: 28px;
+  align-self: start;
+  font-size: 26px;
   letter-spacing: -0.03em;
+}
+
+.prose__body > :first-child {
+  margin-top: 0;
 }
 
 .prose__subtitle {
@@ -315,6 +322,16 @@
 
 .steps {
   padding-left: 20px;
+}
+
+@media (max-width: 860px) {
+  .prose__section {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .prose__title {
+    font-size: 24px;
+  }
 }
 
 .steps li {

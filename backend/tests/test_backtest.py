@@ -4,7 +4,9 @@ Metrics and the simulation are checked on small synthetic inputs whose answers c
 be worked out by hand.  The weight, look-ahead and payload checks use one full run
 on the committed data snapshot (about thirty seconds, shared by the whole module).
 Every Harbour strategy must come out of ``construction.harbour_construction``, so
-the strategy tests compare against that function directly.
+the strategy tests compare against that function directly.  The two earlier
+designs are kept as ablations (``abl_v1``, ``abl_v2``) and must keep reproducing the
+results recorded for them, which is the continuity check on every later change.
 """
 from __future__ import annotations
 
@@ -41,10 +43,17 @@ from robo.risk_profile import PROFILES
 
 ALL_KEYS = ["equal_weight", "sixty_forty", "max_sharpe_sample", "min_variance",
             "robo_1", "robo_2", "robo_3", "robo_4", "robo_5",
-            "abl_v1", "abl_no_overlay", "abl_ewma_overlay", "abl_no_views", "abl_no_band", "abl_conf_100"]
-OVERLAY_KEYS = ["robo_1", "robo_2", "robo_3", "robo_4", "robo_5",
+            "abl_v1", "abl_v2", "abl_no_overlay", "abl_ewma_overlay", "abl_no_views", "abl_no_band", "abl_conf_100"]
+OVERLAY_KEYS = ["robo_1", "robo_2", "robo_3", "robo_4", "robo_5", "abl_v2",
                 "abl_ewma_overlay", "abl_no_views", "abl_no_band", "abl_conf_100"]     # strategies with a risk overlay
 BAND_FREE_KEYS = ["equal_weight", "sixty_forty", "max_sharpe_sample", "min_variance", "abl_v1", "abl_no_band"]
+RAW_VIEW_KEYS = ["abl_v1", "abl_v2"]                       # feed the forecasts to Black-Litterman at face value
+SKILL_VIEW_KEYS = ["robo_1", "robo_2", "robo_3", "robo_4", "robo_5", "abl_no_overlay", "abl_ewma_overlay",
+                   "abl_no_band", "abl_conf_100"]          # use views sized by the forecaster's skill
+# Results recorded for the earlier designs (CAGR, volatility, Sharpe, max drawdown, average one-way turnover).
+V1_RESULT = {"cagr": 0.0346, "volatility": 0.1008, "sharpe": 0.22, "max_drawdown": -0.286, "avg_turnover": 0.389}
+V2_RESULT = {"cagr": 0.0456, "volatility": 0.0926, "sharpe": 0.34, "max_drawdown": -0.231, "avg_turnover": 0.311}
+RECORD_TOLERANCE = {"cagr": 5e-5, "volatility": 5e-5, "sharpe": 5e-3, "max_drawdown": 5e-4, "avg_turnover": 5e-4}
 METRIC_KEYS = {"cagr", "volatility", "sharpe", "sortino", "max_drawdown", "calmar", "var_95", "cvar_95",
                "avg_turnover", "total_return", "best_month", "worst_month"}
 SPOT_DATES = ["2012-03-30", "2015-06-30", "2020-03-31", "2026-09-30"]   # first, calm, crash, last rebalance
@@ -76,8 +85,8 @@ def _metrics(returns: pd.Series, rf: float = 0.0, turnover=()) -> dict:
     return bt.performance_metrics(returns, pd.Series(rf, index=returns.index), pd.Series(list(turnover), dtype=float))
 
 
-def _weights_at(date: str, prices, macro, predictions) -> dict[str, pd.Series]:
-    snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, predictions)
+def _weights_at(date: str, prices, macro, predictions, skill) -> dict[str, pd.Series]:
+    snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, predictions, skill)
     return {s.key: s.decide(snapshot).weights for s in bt.build_strategies()}
 
 
@@ -107,7 +116,7 @@ def test_every_strategy_has_a_one_sentence_description():
         assert text.count(". ") == 0, strategy.key                          # one sentence
 
 
-def test_benchmarks_and_the_two_ablations_without_a_band_rebalance_fully_every_month():
+def test_benchmarks_and_the_ablations_without_a_band_rebalance_fully_every_month():
     by_key = {s.key: s for s in bt.build_strategies()}
     for key in ALL_KEYS:
         expected = 0.0 if key in BAND_FREE_KEYS else REBALANCE_BAND
@@ -182,11 +191,11 @@ def test_fixed_rule_benchmarks_hold_the_same_weights_every_month(run):
 
 @pytest.mark.parametrize("date", SPOT_DATES)
 def test_each_profile_is_built_by_the_construction_module_and_stays_inside_its_forecast_budget(date, prices, macro, nested):
-    snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions)
+    snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions, nested.skill)
     strategies = {s.key: s for s in bt.build_strategies()}
     for profile in PROFILES:
         key = f"robo_{profile['level']}"
-        built = cn.harbour_construction(snapshot.lw_cov, snapshot.ml_cov, snapshot.views, VIEW_CONFIDENCE,
+        built = cn.harbour_construction(snapshot.lw_cov, snapshot.ml_cov, snapshot.skilled_views, VIEW_CONFIDENCE,
                                         profile["target_vol"])
         chosen = strategies[key].decide(snapshot)
         pd.testing.assert_series_equal(chosen.weights, built.weights, check_names=False, rtol=0, atol=1e-12)
@@ -208,12 +217,12 @@ def test_the_overlay_lifts_short_term_treasuries_in_the_crash_and_never_exceeds_
 
 @pytest.mark.parametrize("date", SPOT_DATES)
 def test_each_ablation_is_the_construction_with_exactly_one_choice_changed(date, prices, macro, nested):
-    s = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions)
+    s = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions, nested.skill)
     weights = {strategy.key: strategy.decide(s).weights for strategy in bt.build_strategies()}
     budget = 0.10
 
-    def build(confidence=VIEW_CONFIDENCE, overlay=None):
-        return cn.harbour_construction(s.lw_cov, s.ml_cov, s.views, confidence, budget, overlay_vol_cov=overlay)
+    def build(confidence=VIEW_CONFIDENCE, overlay=None, views=s.skilled_views):
+        return cn.harbour_construction(s.lw_cov, s.ml_cov, views, confidence, budget, overlay_vol_cov=overlay)
 
     def same(key, expected):
         pd.testing.assert_series_equal(weights[key], expected, check_names=False, rtol=0, atol=1e-12, obj=key)
@@ -224,7 +233,8 @@ def test_each_ablation_is_the_construction_with_exactly_one_choice_changed(date,
     same("abl_ewma_overlay", build(overlay=s.ewma_cov).weights)
     same("abl_no_views", build(confidence=0.0).weights)
     same("abl_conf_100", build(confidence=1.0).weights)
-    # v1: the ML covariance used for the prior, the posterior and the constraint, with no overlay.
+    same("abl_v2", build(views=s.views).weights)                           # v2: the raw forecasts at face value
+    # v1: the ML covariance used for the prior, the posterior and the constraint, raw views, no overlay.
     reference = pd.Series(REFERENCE_WEIGHTS).reindex(s.ml_cov.index)
     prior = implied_equilibrium_returns(s.ml_cov, reference, RISK_AVERSION)
     same("abl_v1", max_return_for_vol(black_litterman(prior, s.ml_cov, s.views, VIEW_CONFIDENCE), s.ml_cov, budget))
@@ -232,26 +242,72 @@ def test_each_ablation_is_the_construction_with_exactly_one_choice_changed(date,
 
 def test_ablations_react_only_to_the_inputs_they_are_built_from(prices, macro, nested):
     date = pd.Timestamp("2018-06-29")
-    base = _weights_at(date, prices, macro, nested.predictions)
+    base = _weights_at(date, prices, macro, nested.predictions, nested.skill)
+    benchmarks = ("equal_weight", "sixty_forty", "min_variance", "max_sharpe_sample")
+
     flipped = nested.predictions.assign(ret_pred=0.02 - nested.predictions["ret_pred"])
-    other_views = _weights_at(date, prices, macro, flipped)
-    for key in ("abl_no_views", "equal_weight", "sixty_forty", "min_variance", "max_sharpe_sample"):
+    other_views = _weights_at(date, prices, macro, flipped, nested.skill)
+    for key in ("abl_no_views", *benchmarks):
         pd.testing.assert_series_equal(base[key], other_views[key], rtol=0, atol=1e-12)
-    for key in ("robo_3", "abl_v1", "abl_no_overlay", "abl_ewma_overlay", "abl_conf_100", "abl_no_band"):
+    for key in ("robo_3", "abl_v1", "abl_v2", "abl_no_overlay", "abl_ewma_overlay", "abl_conf_100", "abl_no_band"):
         assert (base[key] - other_views[key]).abs().max() > 1e-3, key
 
+    # The volatility forecast drives the overlay and, through the score, the size of the skill-scaled tilt.
+    # The raw-view core (v2) ignores it, so only its overlay reacts.
     wilder = nested.predictions.assign(vol_pred=nested.predictions["vol_pred"] * 3.0)
-    other_vol = _weights_at(date, prices, macro, wilder)
-    for key in ("abl_no_overlay", "abl_ewma_overlay", "equal_weight", "min_variance", "max_sharpe_sample"):
+    other_vol = _weights_at(date, prices, macro, wilder, nested.skill)
+    for key in benchmarks:
         pd.testing.assert_series_equal(base[key], other_vol[key], rtol=0, atol=1e-12)
-    for key in ("robo_3", "abl_v1", "abl_no_views", "abl_conf_100", "abl_no_band"):
+    for key in ("robo_3", "abl_v1", "abl_v2", "abl_no_views", "abl_conf_100", "abl_no_band", "abl_no_overlay",
+                "abl_ewma_overlay"):
         assert (base[key] - other_vol[key]).abs().max() > 1e-3, key
 
 
+def test_the_skill_input_moves_only_the_strategies_that_use_skill_scaled_views(prices, macro, nested):
+    date = pd.Timestamp("2018-06-29")
+    assert nested.skill.loc[bt.month_label(date)] > 0.0
+    base = _weights_at(date, prices, macro, nested.predictions, nested.skill)
+    unskilled = _weights_at(date, prices, macro, nested.predictions, nested.skill * 0.0)
+    for key in set(ALL_KEYS) - set(SKILL_VIEW_KEYS):               # benchmarks, raw-view ablations and no-views
+        pd.testing.assert_series_equal(base[key], unskilled[key], rtol=0, atol=1e-12, obj=key)
+    for key in SKILL_VIEW_KEYS:
+        assert (base[key] - unskilled[key]).abs().max() > 1e-3, key
+    # No skill, no views: the Balanced strategy is then exactly its no-views self.
+    s = bt.snapshot_at(date, prices, macro, nested.predictions, nested.skill)
+    no_views = cn.harbour_construction(s.lw_cov, s.ml_cov, s.views, 0.0, 0.10).weights
+    pd.testing.assert_series_equal(unskilled["robo_3"], no_views, check_names=False, rtol=0, atol=1e-12)
+
+
 def test_more_confidence_in_the_views_moves_the_core_further_from_the_no_views_one(prices, macro, nested):
-    s = bt.snapshot_at(pd.Timestamp("2018-06-29"), prices, macro, nested.predictions)
-    cores = {c: cn.harbour_construction(s.lw_cov, s.ml_cov, s.views, c, 0.10).core for c in (0.0, 0.25, 1.0)}
+    s = bt.snapshot_at(pd.Timestamp("2018-06-29"), prices, macro, nested.predictions, nested.skill)
+    cores = {c: cn.harbour_construction(s.lw_cov, s.ml_cov, s.skilled_views, c, 0.10).core for c in (0.0, 0.25, 1.0)}
     assert 0 < (cores[0.25] - cores[0.0]).abs().sum() < (cores[1.0] - cores[0.0]).abs().sum()
+
+
+def test_before_the_model_has_a_track_record_there_are_no_views_at_all(run, nested):
+    """With fewer than 24 months of out-of-sample history the IC is 0, so the views equal the prior."""
+    quiet = [d for d in run.targets["robo_3"].index if nested.skill.loc[bt.month_label(d)] == 0.0]
+    assert len(quiet) == fc.NESTED_MIN_HISTORY_MONTHS and quiet[0] == pd.Timestamp("2012-03-30")
+    assert quiet == list(run.targets["robo_3"].index[:len(quiet)])        # the quiet months come first, with no gaps
+    for key in ("robo_3", "abl_no_band", "abl_conf_100"):                  # same budget and overlay as abl_no_views
+        pd.testing.assert_frame_equal(run.targets[key].loc[quiet], run.targets["abl_no_views"].loc[quiet],
+                                      rtol=0, atol=1e-9, obj=key)
+    later = run.targets["robo_3"].index[len(quiet):]
+    assert (run.targets["robo_3"].loc[later] - run.targets["abl_no_views"].loc[later]).abs().max().max() > 1e-3
+
+
+def test_the_skill_scaled_tilt_is_small_next_to_the_raw_forecasts_and_the_equilibrium_prior(prices, macro, nested):
+    """In v2 the raw views were nearly three times the prior; sized by skill the tilt is a fraction of it."""
+    dates, _ = bt.backtest_window(prices.index, nested.predictions)
+    tilt, raw, anchor = [], [], []
+    for date in dates[fc.NESTED_MIN_HISTORY_MONTHS::12]:                 # once a year, after the track record exists
+        s = bt.snapshot_at(date, prices, macro, nested.predictions, nested.skill)
+        prior = cn.equilibrium_prior(s.lw_cov)
+        tilt.append((s.skilled_views - prior).abs().mean())
+        raw.append((s.views - prior).abs().mean())
+        anchor.append(prior.abs().mean())
+    assert 0.0 < np.mean(tilt) < np.mean(raw) / 4.0
+    assert np.mean(tilt) < np.mean(anchor) < np.mean(raw)
 
 
 def test_ewma_volatility_follows_the_riskmetrics_recursion():
@@ -266,7 +322,7 @@ def test_ewma_volatility_follows_the_riskmetrics_recursion():
 
 def test_the_ewma_covariance_uses_the_forecast_modules_ewma_volatility_and_the_ledoit_wolf_correlation(prices, macro, nested):
     date = pd.Timestamp("2019-05-31")
-    s = bt.snapshot_at(date, prices, macro, nested.predictions)
+    s = bt.snapshot_at(date, prices, macro, nested.predictions, nested.skill)
     expected = fc.features_asof(prices, macro, date)["ewma_vol"]
     np.testing.assert_allclose(np.sqrt(np.diag(s.ewma_cov)), expected.to_numpy(), rtol=1e-9)
     np.testing.assert_allclose(bt._correlation(s.ewma_cov).to_numpy(), bt._correlation(s.lw_cov).to_numpy(), atol=1e-6)
@@ -276,7 +332,7 @@ def test_the_ewma_covariance_uses_the_forecast_modules_ewma_volatility_and_the_l
 
 def test_snapshot_inputs_follow_the_documented_windows(prices, macro, nested):
     date = pd.Timestamp("2019-05-31")
-    s = bt.snapshot_at(date, prices, macro, nested.predictions)
+    s = bt.snapshot_at(date, prices, macro, nested.predictions, nested.skill)
     monthly = monthly_returns(prices.loc[:date]).tail(SAMPLE_MEAN_LOOKBACK_MONTHS)
     pd.testing.assert_series_equal(s.sample_mu, monthly.mean() * MONTHS)
     pd.testing.assert_frame_equal(s.sample_cov, monthly.cov() * MONTHS)
@@ -289,15 +345,35 @@ def test_snapshot_inputs_follow_the_documented_windows(prices, macro, nested):
     np.testing.assert_allclose(bt._correlation(s.ml_cov).to_numpy(), bt._correlation(s.lw_cov).to_numpy(), atol=1e-6)
 
 
+def test_snapshot_views_are_the_raw_forecasts_and_the_skill_scaled_ones(prices, macro, nested):
+    date = pd.Timestamp("2019-05-31")
+    s = bt.snapshot_at(date, prices, macro, nested.predictions, nested.skill)
+    forecasts = nested.predictions.xs(bt.month_label(date), level="date").reindex(list(TICKERS))
+    assert s.ic == nested.skill.loc[bt.month_label(date)] > 0.0
+    expected = cn.skill_scaled_views(cn.equilibrium_prior(s.lw_cov), forecasts["ret_pred"], forecasts["vol_pred"], s.ic)
+    pd.testing.assert_series_equal(s.skilled_views, expected, rtol=0, atol=1e-15)
+    assert (s.skilled_views - cn.equilibrium_prior(s.lw_cov)).abs().max() > 0.0
+    early = bt.snapshot_at(pd.Timestamp("2013-06-28"), prices, macro, nested.predictions, nested.skill)
+    assert early.ic == 0.0
+    pd.testing.assert_series_equal(early.skilled_views, cn.equilibrium_prior(early.lw_cov), check_names=False,
+                                   rtol=0, atol=0)
+
+
 def test_only_month_end_trading_days_are_accepted(prices, macro, nested):
     for not_a_rebalance_day in ("2015-06-15", "2015-06-28", "2015-06-30 12:00"):   # mid-month, Sunday, off-calendar
         with pytest.raises(ValueError, match="not a month-end trading day"):
-            bt.snapshot_at(pd.Timestamp(not_a_rebalance_day), prices, macro, nested.predictions)
+            bt.snapshot_at(pd.Timestamp(not_a_rebalance_day), prices, macro, nested.predictions, nested.skill)
 
 
 def test_missing_forecasts_raise_a_clear_error(prices, macro, nested):
     with pytest.raises(KeyError, match="No ML forecasts"):
-        bt.snapshot_at(pd.Timestamp("2026-10-30"), prices, macro, nested.predictions)
+        bt.snapshot_at(pd.Timestamp("2026-10-30"), prices, macro, nested.predictions, nested.skill)
+
+
+def test_a_missing_skill_value_raises_a_clear_error(prices, macro, nested):
+    label = bt.month_label(pd.Timestamp("2018-06-29"))
+    with pytest.raises(KeyError, match="No view skill"):
+        bt.snapshot_at(pd.Timestamp("2018-06-29"), prices, macro, nested.predictions, nested.skill.drop(label))
 
 
 def test_checked_weights_cleans_dust_and_rejects_bad_portfolios():
@@ -319,8 +395,9 @@ def test_weights_at_a_date_are_the_same_when_the_data_is_cut_at_that_date(date, 
     cut = pd.Timestamp(date)
     label = bt.month_label(cut)
     labels = nested.predictions.index.get_level_values("date")
-    full = _weights_at(cut, prices, macro, nested.predictions)
-    truncated = _weights_at(cut, prices.loc[:cut], macro.loc[:cut], nested.predictions[labels <= label])
+    full = _weights_at(cut, prices, macro, nested.predictions, nested.skill)
+    truncated = _weights_at(cut, prices.loc[:cut], macro.loc[:cut], nested.predictions[labels <= label],
+                            nested.skill[nested.skill.index <= label])
     for key in ALL_KEYS:
         pd.testing.assert_series_equal(full[key], truncated[key], rtol=0, atol=1e-12, obj=key)
 
@@ -337,15 +414,17 @@ def test_weights_do_not_change_when_everything_after_the_date_is_replaced_by_noi
     noisy_preds = nested.predictions.copy()
     after = noisy_preds.index.get_level_values("date") > label
     noisy_preds.loc[after] = rng.uniform(0.01, 0.5, size=(int(after.sum()), 2))
-    real = _weights_at(cut, prices, macro, nested.predictions)
-    scrambled = _weights_at(cut, noisy_prices, noisy_macro, noisy_preds)
+    noisy_skill = nested.skill.copy()
+    noisy_skill[noisy_skill.index > label] = rng.uniform(-0.5, 0.5, size=int((noisy_skill.index > label).sum()))
+    real = _weights_at(cut, prices, macro, nested.predictions, nested.skill)
+    scrambled = _weights_at(cut, noisy_prices, noisy_macro, noisy_preds, noisy_skill)
     for key in ALL_KEYS:
         pd.testing.assert_series_equal(real[key], scrambled[key], rtol=0, atol=1e-12, obj=key)
 
 
 def test_targets_are_reproducible(run, prices, macro, nested):
     dates = run.targets["robo_3"].index[:6]
-    again = bt.build_targets(bt.build_strategies(), dates, prices, macro, nested.predictions)
+    again = bt.build_targets(bt.build_strategies(), dates, prices, macro, nested.predictions, nested.skill)
     for key in ALL_KEYS:
         pd.testing.assert_frame_equal(again.weights[key], run.targets[key].loc[dates], rtol=0, atol=1e-12)
         pd.testing.assert_series_equal(again.scales[key], run.scales[key].loc[dates], rtol=0, atol=1e-12)
@@ -647,7 +726,7 @@ def _floats(value):
 
 def test_payload_has_the_spec_layout(payload):
     assert set(payload) == {"generated_at_utc", "start", "end", "cost_bps", "view_confidence", "rebalance_band",
-                            "dates", "strategies", "risk_targeting", "model_selection"}
+                            "dates", "strategies", "risk_targeting", "model_selection", "view_skill"}
     assert payload["rebalance_band"] == REBALANCE_BAND
     assert payload["start"] == "2012-03-30" and payload["end"] == "2026-10-30"
     assert payload["cost_bps"] == TRANSACTION_COST_BPS and payload["view_confidence"] == VIEW_CONFIDENCE
@@ -728,12 +807,46 @@ def test_model_selection_is_recorded_in_the_payload(payload, nested):
     assert payload["model_selection"][0] == {"from": "2012-03-31", "vol": "har", "ret": "hist_mean"}
 
 
+def test_view_skill_records_the_ic_that_sized_the_views_at_every_rebalance(payload, run, nested):
+    path = payload["view_skill"]
+    assert [item["from"] for item in path] == [bt.month_label(d).strftime("%Y-%m-%d") for d in run.targets["robo_3"].index]
+    assert all(set(item) == {"from", "ic"} for item in path)
+    np.testing.assert_allclose([item["ic"] for item in path],
+                               [nested.skill.loc[bt.month_label(d)] for d in run.targets["robo_3"].index], atol=1e-6)
+    assert all(item["ic"] == 0.0 for item in path[:fc.NESTED_MIN_HISTORY_MONTHS])
+    assert all(0.0 < item["ic"] < 0.2 for item in path[fc.NESTED_MIN_HISTORY_MONTHS:])
+
+
+# ------------------------------------------------------------------ continuity with the earlier designs
+
+@pytest.mark.parametrize("key,record", [("abl_v1", V1_RESULT), ("abl_v2", V2_RESULT)])
+def test_the_earlier_designs_still_reproduce_their_recorded_results(key, record, payload):
+    """v1 (ML covariance, raw views) and v2 (Ledoit-Wolf core, raw views, overlay, band) are kept as ablations.
+
+    Their numbers were recorded when those designs were the product; matching them to the
+    precision recorded shows that the v3 change touched only the views and nothing else.
+    """
+    metrics = {s["key"]: s["metrics"] for s in payload["strategies"]}[key]
+    for name, expected in record.items():
+        assert metrics[name] == pytest.approx(expected, abs=RECORD_TOLERANCE[name]), (key, name)
+
+
+def test_v3_is_v2_with_skill_scaled_views_and_it_trades_less(run):
+    """The two share the strategy, overlay and band; they differ from the first month, in which v2 already acts on raw views."""
+    v2, v3 = run.targets["abl_v2"], run.targets["robo_3"]
+    quiet = v3.index[:fc.NESTED_MIN_HISTORY_MONTHS]
+    assert (v2.loc[quiet] - v3.loc[quiet]).abs().max().max() > 1e-3
+    assert {s.key: s.band for s in run.strategies}["abl_v2"] == REBALANCE_BAND
+    assert run.simulations["abl_v2"].turnover.mean() > run.simulations["robo_3"].turnover.mean()
+
+
 def test_committed_backtest_file_has_the_same_layout():
     path = Path(CACHE_DIR) / "backtest.json"
     if not path.exists():
         pytest.skip("run python -m robo.backtest to create data/cache/backtest.json")
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert [s["key"] for s in saved["strategies"]] == ALL_KEYS
-    assert {"dates", "risk_targeting", "model_selection", "cost_bps", "view_confidence", "rebalance_band"} <= set(saved)
+    assert {"dates", "risk_targeting", "model_selection", "view_skill", "cost_bps", "view_confidence",
+            "rebalance_band"} <= set(saved)
     assert all("description" in s for s in saved["strategies"])
     assert all(len(s["equity"]) == len(saved["dates"]) for s in saved["strategies"])

@@ -5,12 +5,12 @@
 #
 # ## Key findings
 #
-# 1. **Volatility is predictable and ML beats the simple baselines.** Over [[n_obs:,.0f]] out-of-sample asset-months ([[eval_start]] to [[eval_end]]), the selected model ([[vol_selected_label]]) has a QLIKE loss of [[qlike_selected:.4f]], against [[qlike_naive:.4f]] for "next month looks like last month" ([[qlike_gain_vs_naive:.0%]] lower) and [[qlike_ewma:.4f]] for the RiskMetrics EWMA ([[qlike_gain_vs_ewma:.0%]] lower). The Diebold-Mariano test gives t = [[dm_vs_naive:.1f]] against the naive forecast (clearly significant) and t = [[dm_vs_ewma:.1f]] against EWMA ([[dm_vs_ewma_verdict]]).
-# 2. **The accuracy gain over EWMA is real but modest.** Pooled R-squared is [[r2_selected:.2f]] against [[r2_naive:.2f]] for the naive forecast and [[r2_ewma:.2f]] for EWMA. Within a single asset (a harder test, since bonds and equities no longer differ in level) the selected model's R-squared has a median of [[median_r2_within:.2f]] against [[median_r2_within_naive:.2f]] for the naive forecast.
-# 3. **Three months of realised volatility carries the signal.** In the permutation test, shuffling 3-month realised volatility raises the QLIKE by [[top_importance:.3f]], [[top_importance_ratio:.0f]] times the next feature ([[second_feature]], [[second_importance:.3f]]); the asset class comes third ([[third_importance:.3f]]).
-# 4. **Errors grow in a crisis, but so does the advantage over naive.** In months that start with a VIX above 25 ([[share_stressed:.0%]] of the sample) the mean absolute error is [[mae_stressed:.1%]] of annualised volatility against [[mae_calm:.1%]] when the VIX is below 15 ([[mae_ratio:.1f]] times larger); the model still cuts the naive error by [[mae_gain_stressed:.0%]] in stressed months.
-# 5. **Returns are barely predictable.** The selected return model ([[ret_selected_label]]) has a rank information coefficient of [[ic_selected:.3f]] (t = [[ic_t_selected:.1f]]) and a hit rate of [[hit_selected:.1%]], but its out-of-sample R-squared against the historical mean is [[r2_oos_selected:.1%]]: it ranks assets slightly better than chance without forecasting their size. For the median ETF, [[median_years_needed:.0f]] years of monthly data would be needed before its average excess return is statistically distinguishable from zero (SPY, the best case: [[spy_years_needed:.0f]]).
-# 6. **The choice of model is itself tested out of sample.** The backtest picks the models again at each annual refit, using only results available then (nested selection). That path starts with the theory-based defaults ([[first_vol_model]] and [[first_ret_model]]) and ends on [[last_vol_model]] and [[last_ret_model]]. Honest selection costs a QLIKE of [[nested_qlike_cost:.4f]] relative to choosing the winner with hindsight ([[nested_qlike:.4f]] against [[qlike_selected:.4f]]).
+# 1. **Volatility is predictable: ML beats the naive forecast clearly and EWMA modestly.** Over [[n_obs:,.0f]] out-of-sample asset-months ([[eval_start]] to [[eval_end]]), the selected model ([[vol_selected_label]]) has a QLIKE loss of [[qlike_selected:.4f]], against [[qlike_naive:.4f]] for "next month looks like last month" ([[qlike_gain_vs_naive:.0%]] lower) and [[qlike_ewma:.4f]] for the RiskMetrics EWMA ([[qlike_gain_vs_ewma:.0%]] lower). The Diebold-Mariano test gives t = [[dm_vs_naive:.1f]] against the naive forecast (clearly significant) and t = [[dm_vs_ewma:.1f]] against EWMA (the gap is [[dm_vs_ewma_verdict]]).
+# 2. **The accuracy gain over a simple EWMA is modest.** Pooled R-squared is [[r2_selected:.2f]] against [[r2_naive:.2f]] for the naive forecast and [[r2_ewma:.2f]] for EWMA. Within a single asset (a harder test, since bonds and equities no longer differ in level) the selected model's R-squared has a median of [[median_r2_within:.2f]] against [[median_r2_within_naive:.2f]] for the naive forecast.
+# 3. **Three months of realised volatility carries the signal.** In the permutation test, shuffling 3-month realised volatility raises the QLIKE by [[top_importance:.3f]], [[top_importance_ratio:.0f]] times the next feature ([[second_feature]], [[second_importance:.3f]]); the third is [[third_feature]] ([[third_importance:.3f]]).
+# 4. **Errors are several times larger in a crisis, but the model's edge over naive holds.** In months that start with a VIX above 25 ([[share_stressed:.0%]] of the sample) the mean absolute error is [[mae_stressed:.1%]] of annualised volatility against [[mae_calm:.1%]] when the VIX is below 15 ([[mae_ratio:.1f]] times larger); the model still cuts the naive error by [[mae_gain_stressed:.0%]] in stressed months.
+# 5. **Returns are barely predictable, so the views are sized by demonstrated skill.** The selected return model ([[ret_selected_label]]) has a rank information coefficient of [[ic_selected:.3f]] (t = [[ic_t_selected:.1f]]) and a hit rate of [[hit_selected:.1%]], but its out-of-sample R-squared against the historical mean is [[r2_oos_selected:.1%]]: it ranks assets slightly better than chance without forecasting their size. Taken at face value its forecasts moved expected returns by [[bt_mean_abs_raw_tilt:.1%]] a year in the backtest, [[raw_tilt_to_prior:.1f]] times the market-implied returns they were meant to adjust; sized by the model's own IC (alpha = IC x volatility x score) the tilt is [[bt_mean_abs_alpha:.2%]]. For the median ETF, [[median_years_needed:.0f]] years of monthly data would be needed before its average excess return is statistically distinguishable from zero ([[best_years_ticker]], the best case: [[best_years_needed:.0f]]).
+# 6. **Model choice and skill are both measured out of sample.** The backtest picks the models again at each annual refit, using only results available then (nested selection). That path starts with the theory-based defaults ([[first_vol_model]] and [[first_ret_model]]) and ends on [[last_vol_model]] and [[last_ret_model]]; honest selection costs a QLIKE of [[nested_qlike_cost:.4f]] relative to choosing the winner with hindsight ([[nested_qlike:.4f]] against [[qlike_selected:.4f]]). The IC that sizes the views is the model's track record at each date: zero for the first 24 months (no views), then [[ic_path_mean:.3f]] on average (range [[ic_path_min:.3f]] to [[ic_path_max:.3f]], never negative); the first views appear in [[first_view_month]].
 
 # %%
 from __future__ import annotations
@@ -29,16 +29,19 @@ from scipy import stats
 
 sys.path.insert(0, str(Path.cwd()))
 import style
+from robo.advisor import build_portfolio
+from robo.backtest import backtest_window, snapshot_at
 from robo.config import (CACHE_DIR, COV_LOOKBACK_DAYS, MIN_TRAIN_MONTHS, MONTHS, RETRAIN_EVERY_MONTHS, SEED,
                          TICKERS, TRADING_DAYS, VIEW_CONFIDENCE)
-from robo.construction import harbour_construction
+from robo.construction import equilibrium_prior, harbour_construction, skill_scaled_views
 from robo.data import daily_log_returns, daily_returns, load_macro, load_prices, monthly_returns, risk_free_daily
-from robo.forecast import (FEATURE_COLUMNS, FEATURE_LABELS, forecast, build_panel, features_asof, qlike_loss,
-                           return_metrics, walk_forward_evaluate, walk_forward_predictions_nested)
+from robo.forecast import (FEATURE_COLUMNS, FEATURE_LABELS, NESTED_MIN_HISTORY_MONTHS, build_panel, features_asof, forecast,
+                           qlike_loss, return_metrics, return_model_ic, walk_forward_evaluate,
+                           walk_forward_predictions_nested)
 # Private on purpose: the evaluation needs every candidate's out-of-sample predictions, which the public
 # functions only return for the selected models.
 from robo.forecast import _walk_forward
-from robo.optimizer import cov_from_vol_and_corr, ledoit_wolf_cov
+from robo.optimizer import black_litterman, cov_from_vol_and_corr, ledoit_wolf_cov
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 style.apply()
@@ -119,7 +122,7 @@ print(pd.DataFrame({"by hand": by_hand, "in panel": in_panel}).round(6))
 assert all(abs(by_hand[k] - in_panel[k]) < 1e-9 for k in by_hand)
 
 # %% [markdown]
-# **Why predict the log of volatility.** Volatility is strictly positive and right-skewed: a few crisis months are several times larger than a typical month. Modelling its logarithm keeps forecasts positive, treats errors as proportional (a 2-point miss matters more for a bond fund than for emerging-market equities) and gives a roughly symmetric target.
+# **Why predict the log of volatility.** Volatility is strictly positive and right-skewed: a few crisis months are several times larger than a typical month. Modelling its logarithm keeps forecasts positive, treats errors as proportional (a 2-point miss matters more for a bond fund than for emerging-market equities) and gives a far more symmetric target: the skewness falls from [[skew_raw:.1f]] to [[skew_log:.1f]], so the remaining tail is on the side of calm months, not of crises.
 
 # %%
 fig, (ax_raw, ax_log) = plt.subplots(1, 2, figsize=(10, 3.8))
@@ -131,7 +134,7 @@ ax_log.set_title(f"Log of next-month volatility: skewness {kf['skew_log']:.1f}")
 ax_raw.set_xlabel("Annualised volatility")
 ax_log.set_xlabel("log(annualised volatility)")
 ax_raw.set_ylabel("Asset-months")
-style.headline(fig, "Taking logs turns a heavily skewed target into a near-symmetric one")
+style.headline(fig, f"Taking logs cuts the skewness of the target from {kf['skew_raw']:.1f} to {kf['skew_log']:.1f}")
 style.save(fig, "ml_target_distribution")
 plt.show()
 
@@ -164,7 +167,7 @@ kf["n_refits"] = len(first_blocks)
 # %% [markdown]
 # ### What this means for Harbour
 #
-# The panel has [[n_rows_panel:,.0f]] rows with no missing values, and the two checks above show that the feature pipeline is leak-free: changing or deleting everything after the forecast date changes the features by [[leak_gap_scrambled:.0e]]. Everything that follows is therefore a genuine out-of-sample test, with [[n_refits:.0f]] refits and a first forecast in [[first_test_month]]. The same code path produces the live forecast in the app, so what is evaluated here is what the client receives.
+# The panel has [[n_rows_panel:,.0f]] rows with no missing values, and the two checks above show that the feature pipeline is leak-free: changing or deleting everything after the forecast date leaves every feature unchanged (largest absolute difference [[leak_gap_scrambled:.1f]]). Everything that follows is therefore a genuine out-of-sample test, with [[n_refits:.0f]] refits and a first forecast in [[first_test_month]]. The same code path produces the live forecast in the app, so what is evaluated here is what the client receives.
 
 # %% [markdown]
 # ## 2. The selection rule, stated before the results
@@ -296,10 +299,14 @@ kf["spy_corr_log"] = spy_corr
 worst_month = (spy["rv_next"] - spy[f"vol_{selected_vol}"]).idxmax() + pd.offsets.MonthEnd(1)
 kf["spy_worst_miss_month"] = worst_month.strftime("%B %Y")
 kf["spy_worst_miss_actual"] = float(spy["rv_next"].max())
-kf["spy_worst_miss_pred"] = float(spy.loc[(spy["rv_next"] - spy[f"vol_{selected_vol}"]).idxmax(), f"vol_{selected_vol}"])
+worst_label = (spy["rv_next"] - spy[f"vol_{selected_vol}"]).idxmax()
+kf["spy_worst_miss_pred"] = float(spy.loc[worst_label, f"vol_{selected_vol}"])
+after_label = worst_label + pd.offsets.MonthEnd(1)
+kf["spy_after_miss_actual"], kf["spy_after_miss_pred"] = float(spy.loc[after_label, "rv_next"]), float(spy.loc[after_label, f"vol_{selected_vol}"])
+kf["spy_after_miss_month"] = (after_label + pd.offsets.MonthEnd(1)).strftime("%B %Y")
 
 # %% [markdown]
-# The chart shows the model's honest limits. It follows the slow moves in risk (correlation of logs [[spy_corr_log:.2f]]), but a shock that comes from nowhere cannot be forecast: the largest miss is [[spy_worst_miss_month]], when SPY's realised volatility was [[spy_worst_miss_actual:.0%]] and the forecast made a month earlier was [[spy_worst_miss_pred:.0%]]. After the shock, the forecast catches up within a month, which is what a risk overlay needs.
+# The chart shows the model's honest limits. It follows the slow moves in risk (correlation of logs [[spy_corr_log:.2f]]), but a shock that comes from nowhere cannot be forecast: the largest miss is [[spy_worst_miss_month]], when SPY's realised volatility was [[spy_worst_miss_actual:.0%]] and the forecast made a month earlier was [[spy_worst_miss_pred:.0%]]. After the shock the forecast catches up within a month: for [[spy_after_miss_month]] it was [[spy_after_miss_pred:.0%]] against a realised [[spy_after_miss_actual:.0%]], which is what a risk overlay needs.
 
 # %%
 by_asset = pd.DataFrame(live_eval["volatility"]["by_asset"]).set_index("ticker")
@@ -334,7 +341,11 @@ kf["top_importance"] = float(importance.iloc[0])
 kf["top_importance_ratio"] = float(importance.iloc[0] / importance.iloc[1])
 kf["second_feature"], kf["third_feature"] = str(importance.index[1]), str(importance.index[2])
 kf["second_importance"], kf["third_importance"] = float(importance.iloc[1]), float(importance.iloc[2])
+assert kf["third_feature"] == FEATURE_LABELS["asset_class"], "The text below assumes the asset class is the third most important feature."
 kf["vix_level_importance"] = float(importance["VIX level"])
+vix_ahead = pd.DataFrame({"VIX": macro["VIX"] / 100.0,
+                          "Next 21 days": log_returns["SPY"].rolling(21).std().shift(-21) * np.sqrt(TRADING_DAYS)}).dropna()
+kf["vix_corr_fwd"] = float(vix_ahead["VIX"].corr(vix_ahead["Next 21 days"]))
 kf["vix_change_importance"] = float(importance["VIX change, 1 month"])
 
 fig, ax = plt.subplots(figsize=(9, 4.4))
@@ -352,7 +363,7 @@ style.save(fig, "ml_feature_importance")
 plt.show()
 
 # %% [markdown]
-# **Permutation importance** shuffles one feature across the test rows and measures how much the forecast error rises: a large rise means the model leaned on that feature. [[top_feature]] dominates, [[top_importance_ratio:.0f]] times the next feature ([[second_feature]]). The asset class comes third: it tells the model that bonds sit at a different level from equities. The VIX *level* scores [[vix_level_importance:.4f]], which does not mean the VIX is uninformative (notebook 01 shows a correlation of 0.7 with next month's volatility) but that three months of realised volatility already contain the same information; the monthly change in the VIX still scores [[vix_change_importance:.3f]]. Features that overlap share credit, so each single score understates how much its information matters; the point is the ordering. Returns, momentum and drawdown carry almost nothing for volatility. This matches the clustering and mean reversion in notebook 01: the best predictor of the near future is the recent past.
+# **Permutation importance** shuffles one feature across the test rows and measures how much the forecast error rises: a large rise means the model leaned on that feature. [[top_feature]] dominates, [[top_importance_ratio:.0f]] times the next feature ([[second_feature]]). The asset class is third: it tells the model that bonds sit at a different level from equities. The VIX *level* scores [[vix_level_importance:.4f]], which does not mean the VIX is uninformative (its correlation with SPY's volatility over the next 21 days is [[vix_corr_fwd:.2f]]) but that three months of realised volatility already contain the same information; the monthly change in the VIX still scores [[vix_change_importance:.3f]]. Features that overlap share credit, so each single score understates how much its information matters; the point is the ordering. Returns, momentum and drawdown carry almost nothing for volatility. This matches the clustering and mean reversion in notebook 01: the best predictor of the near future is the recent past.
 
 # %% [markdown]
 # **Error by market regime.** Volatility forecasts are easy in a calm market and hard in a crisis. Months are classified by the VIX at the forecast date (known when the forecast is made): *calm* below 15, *normal* from 15 to 25, *stressed* above 25. The thresholds were fixed before looking at the result.
@@ -479,12 +490,12 @@ kf["roll_ic_max"] = float(ic_series["hgb"].rolling(36).mean().max())
 # %% [markdown]
 # **Why monthly returns are so hard to predict.**
 #
-# 1. **Noise swamps signal.** SPY's monthly excess return has a mean of about [[spy_monthly_mean:.2%]] and a standard deviation of [[spy_monthly_sd:.1%]]. Even for SPY, the best case, [[spy_years_needed:.0f]] years of data are needed before the *average* return is statistically distinguishable from zero; for the median ETF it takes [[median_years_needed:.0f]] years, and the whole history holds [[n_months_total:.0f]] months. For the median ETF, a month's outcome is [[noise_ratio_median:.0f]] times larger than the average effect a model is looking for.
+# 1. **Noise swamps signal.** SPY's monthly excess return has a mean of about [[spy_monthly_mean:.2%]] and a standard deviation of [[spy_monthly_sd:.1%]]. Even for [[best_years_ticker]], the best case, [[best_years_needed:.0f]] years of data are needed before the *average* return is statistically distinguishable from zero (SPY: [[spy_years_needed:.0f]]); for the median ETF it takes [[median_years_needed:.0f]] years, and the whole history holds [[n_months_total:.0f]] months. For the median ETF, a month's outcome is [[noise_ratio_median:.0f]] times larger than the average effect a model is looking for.
 # 2. **Markets compete the signal away.** A pattern that predicts returns is exploited by traders until it shrinks. What remains tends to be small, slow and unstable, which is what the rolling IC shows: its 36-month average ranged from [[roll_ic_min:.2f]] to [[roll_ic_max:.2f]].
 # 3. **Few effective observations.** Fourteen ETFs look like 14 x [[n_months_oos:.0f]] observations, but they move together (notebook 01), so the information content is much smaller.
 # 4. **Ranking is not magnitude.** The selected model's IC of [[ic_selected:.3f]] (t = [[ic_t_selected:.1f]]) says it orders assets slightly better than chance. Its out-of-sample R-squared against the historical mean is [[r2_oos_selected:.1%]], so its *size* estimates are worse than a simple average. Taking the forecast at face value as an expected return would therefore add noise.
 #
-# **How Black-Litterman limits the damage.** The forecasts are never used as expected returns directly. They become *views* in a Black-Litterman model, which starts from the returns implied by the market portfolio (the equilibrium prior) and moves each return only part of the way towards the view, in proportion to a confidence parameter (default [[view_confidence:.0%]]). Confidence 0 ignores the views entirely and 100% follows them almost exactly. The cells below use today's data to show what that parameter does to the Balanced portfolio.
+# **What follows.** Taking a forecast at face value as an expected return would add noise, so Harbour never does. Section 5 measures how much skill the return model has actually demonstrated, date by date and without look-ahead, and section 6 shows how that skill sets the size of the views.
 
 # %%
 total_monthly = monthly_returns(prices)
@@ -492,78 +503,15 @@ rf_monthly = (1 + risk_free_daily(macro)).resample("ME").prod() - 1
 excess_monthly = total_monthly.sub(rf_monthly.reindex(total_monthly.index), axis=0)
 months_needed = (1.96 * excess_monthly.std() / excess_monthly.mean().abs()) ** 2     # months until the mean is 1.96 standard errors from zero
 kf["spy_monthly_mean"], kf["spy_monthly_sd"] = float(excess_monthly["SPY"].mean()), float(excess_monthly["SPY"].std())
+kf["best_years_ticker"], kf["best_years_needed"] = str(months_needed.idxmin()), float(months_needed.min() / 12)
 kf["spy_years_needed"] = float(months_needed["SPY"] / 12)
 kf["median_years_needed"] = float(months_needed.median() / 12)
 kf["n_months_total"] = len(excess_monthly)
 kf["noise_ratio_median"] = float((excess_monthly.std() / excess_monthly.mean().abs()).median())
 kf["view_confidence"] = VIEW_CONFIDENCE
 
-
-def live_inputs() -> dict:
-    """Today's inputs to the portfolio: Ledoit-Wolf covariance, ML-volatility covariance and the ML return views."""
-    live = forecast(prices, macro)
-    daily = daily_returns(prices).tail(COV_LOOKBACK_DAYS)
-    lw_cov = ledoit_wolf_cov(daily, TRADING_DAYS)
-    sd = np.sqrt(np.diag(lw_cov))
-    correlation = lw_cov / np.outer(sd, sd)
-    return {"live": live, "lw_cov": lw_cov, "ml_cov": cov_from_vol_and_corr(live["vol"], correlation)}
-
-
-inputs = live_inputs()
-confidences = [0.0, VIEW_CONFIDENCE, 0.5, 1.0]
-BALANCED_TARGET = 0.10
-built = {c: harbour_construction(inputs["lw_cov"], inputs["ml_cov"], inputs["live"]["views"], c, BALANCED_TARGET) for c in confidences}
-core_weights = pd.DataFrame({f"{c:.0%}": built[c].core for c in confidences})
-display(style.table_style(core_weights.loc[core_weights.max(axis=1) > 0.001], "{:.1%}"))
-turnover_vs_prior = {c: float((built[c].core - built[0.0].core).abs().sum() / 2) for c in confidences}
-posterior_shift = {c: float((built[c].posterior - built[c].prior).abs().mean()) for c in confidences}
-kf["mean_abs_view"] = float(inputs["live"]["views"].abs().mean())
-kf["mean_abs_prior"] = float(built[0.0].prior.abs().mean())
-kf["view_to_prior"] = kf["mean_abs_view"] / kf["mean_abs_prior"]
-kf["tilt_default"], kf["tilt_full"] = turnover_vs_prior[VIEW_CONFIDENCE], turnover_vs_prior[1.0]
-kf["shift_default"], kf["shift_full"] = posterior_shift[VIEW_CONFIDENCE], posterior_shift[1.0]
-kf["live_asof"] = inputs["live"]["asof"].strftime("%d %b %Y")
-
-# %%
-fig, ax = plt.subplots(figsize=(10.5, 3.9))
-left = np.zeros(len(confidences))
-shown = [t for t in TICKERS if max(built[c].core[t] for c in confidences) > 0.005]
-for ticker in shown:
-    widths = np.array([built[c].core[ticker] for c in confidences])
-    ax.barh(range(len(confidences)), widths, left=left, color=style.ASSET_COLOURS[ticker], edgecolor="white", linewidth=0.6, height=0.62, label=ticker)
-    for row, (start, width) in enumerate(zip(left, widths)):
-        if width > 0.06:
-            ax.text(start + width / 2, row, ticker, ha="center", va="center", fontsize=8, color="white" if ticker in ("SPY", "AGG", "IEF") else style.CHARCOAL)
-    left += widths
-ax.set_yticks(range(len(confidences)), [f"Confidence {c:.0%}" + (" (Harbour default)" if c == VIEW_CONFIDENCE else "") for c in confidences])
-ax.invert_yaxis()
-style.percent_axis(ax, axis="x")
-ax.set_xlim(0, 1)
-ax.grid(axis="y", visible=False)
-ax.set_title(f"Balanced strategic core (10% volatility budget), {kf['live_asof']}")
-ax.legend(ncol=len(shown), loc="upper center", bbox_to_anchor=(0.5, -0.08), fontsize=8, handlelength=1.2, columnspacing=0.9)
-style.headline(fig, f"Confidence is the dial: at {VIEW_CONFIDENCE:.0%} the views move {kf['tilt_default']:.0%} of the core, at 100% they move {kf['tilt_full']:.0%}")
-style.save(fig, "ml_confidence_tilt")
-plt.show()
-
 # %% [markdown]
-# Today the ML views have a mean absolute size of [[mean_abs_view:.1%]] a year, [[view_to_prior:.1f]] times the market-implied returns ([[mean_abs_prior:.1%]]): the views are loud, which is exactly why they must be damped. At the default [[view_confidence:.0%]] confidence the views move [[tilt_default:.0%]] of the core portfolio away from the no-view solution; at 100% they move [[tilt_full:.0%]].
-#
-# **An honest assessment.** Damping limits the damage but does not remove it. The backtest ablations in notebook 03 compare the Balanced portfolio with the views on (Sharpe [[bt_sharpe_default:.2f]]), at full confidence ([[bt_sharpe_full:.2f]]) and off ([[bt_sharpe_none:.2f]]), net of costs. In this sample the portfolio without return views did better than the one with them, so the evidence does not support the return model's contribution beyond a statistical curiosity (a significant but small IC). The views remain in the product as a transparent, user-adjustable setting because the design question (how much should a client trust a forecast?) belongs to the client and the adviser, and because the confidence default is low by construction. The finding is reported as it is.
-
-# %%
-by_key = {s["key"]: s for s in stored_backtest["strategies"]}
-kf["bt_sharpe_default"] = by_key["robo_3"]["metrics"]["sharpe"]
-kf["bt_sharpe_full"] = by_key["abl_conf_100"]["metrics"]["sharpe"]
-kf["bt_sharpe_none"] = by_key["abl_no_views"]["metrics"]["sharpe"]
-
-# %% [markdown]
-# ### What this means for Harbour
-#
-# The return model is statistically distinguishable from noise ([[ic_selected:.3f]] IC, t = [[ic_t_selected:.1f]]) but economically weak (R-squared [[r2_oos_selected:.1%]] against the historical mean, hit rate [[hit_selected:.1%]] against [[hit_hist_mean:.1%]] for the baseline). The architecture reflects that: returns are not forecast by ML alone but blended with a market-implied prior at a low confidence, the confidence is visible to the user, and the risk side, where ML is strong, is given the more important role.
-
-# %% [markdown]
-# ## 5. Nested model selection: removing look-ahead from the backtest
+# ## 5. Nested model selection and the IC track record: removing look-ahead from the backtest
 #
 # Applying the selection rule once, to the whole 2012-2026 period, and then backtesting the winner would let the future choose the model. The backtest instead uses **nested selection**: at each annual refit date T the rule is applied again, using only out-of-sample forecasts dated before T. Until 24 months of such history exist, theory-based defaults apply (HAR for volatility, the standard econometric benchmark, and the historical mean for returns, the conservative baseline).
 
@@ -583,6 +531,13 @@ kf["n_ret_switches"] = int((selection["ret"] != selection["ret"].shift()).sum() 
 nested_vol = nested.predictions["vol_pred"].reindex(oos.index)
 kf["nested_qlike"] = float(np.mean(qlike_loss(oos["rv_next"].to_numpy(), nested_vol.to_numpy())))
 kf["nested_qlike_cost"] = kf["nested_qlike"] - kf["qlike_selected"]
+ridge_from = selection.loc[selection["vol"] == selected_vol, "from"].iloc[0]
+loss_gap = pd.Series(qlike_loss(oos["rv_next"].to_numpy(), nested_vol.to_numpy())
+                     - qlike_loss(oos["rv_next"].to_numpy(), oos[f"vol_{selected_vol}"].to_numpy()), index=oos.index)
+before_ridge = oos_dates < ridge_from
+kf["selected_vol_key"], kf["selected_from_month"] = selected_vol, ridge_from.strftime("%B %Y")
+kf["nested_gap_early"], kf["nested_gap_late"] = float(loss_gap[before_ridge].mean()), float(loss_gap[~before_ridge].mean())
+kf["nested_gap_early_share"] = float(loss_gap[before_ridge].sum() / loss_gap.sum())
 nested_ret = pd.DataFrame({"ret_nested": nested.predictions["ret_pred"].reindex(oos.index)}).join(oos[["ret_next"]])
 kf["nested_ic"] = float(nested_ret.groupby(level="date").apply(
     lambda g: stats.spearmanr(g["ret_nested"], g["ret_next"])[0] if g["ret_nested"].nunique() > 1 else 0.0).mean())
@@ -610,17 +565,211 @@ plt.show()
 # %% [markdown]
 # The path is informative in itself. The first two years use the defaults, because there is not yet enough out-of-sample history to rank the models. The volatility choice then moves to [[last_vol_model]] after [[n_vol_switches:.0f]] switches, the same winner as the full-period rule ([[vol_selected_label]]). The return choice switches [[n_ret_switches:.0f]] time(s): gradient boosting overtakes the historical mean once its IC history is long enough.
 #
-# **What honest selection costs.** On the volatility side, the nested forecasts have a QLIKE of [[nested_qlike:.4f]] over the whole evaluation period, against [[qlike_selected:.4f]] for the model chosen with hindsight: a difference of [[nested_qlike_cost:.4f]], mostly the early years on the HAR and EWMA defaults. That small gap is the size of the look-ahead that the nested design removes from the backtest. The IC of the nested return forecasts is [[nested_ic:.3f]], against [[ic_selected:.3f]] for the hindsight choice.
+# **What honest selection costs.** On the volatility side, the nested forecasts have a QLIKE of [[nested_qlike:.4f]] over the whole evaluation period, against [[qlike_selected:.4f]] for the model chosen with hindsight: a difference of [[nested_qlike_cost:.4f]]. Before the choice reaches [[selected_vol_key]] in [[selected_from_month]] the nested forecasts lose [[nested_gap_early:.4f]] per observation to the hindsight model, and afterwards [[nested_gap_late:.4f]]: [[nested_gap_early_share:.0%]] of the cost is the early years on the defaults and the first selections. That small gap is the size of the look-ahead that the nested design removes from the backtest. The IC of the nested return forecasts is [[nested_ic:.3f]], against [[ic_selected:.3f]] for the hindsight choice.
 
 # %% [markdown]
-# ## 6. What machine learning does in Harbour
+# **The track record behind the views.** Black-Litterman has to be told how far to trust the return model. Harbour measures that the same honest way: at each rebalance date, the model's *demonstrated skill* is the mean rank IC of the return model in force, computed only from out-of-sample forecasts dated before that day (their outcomes were known by then). Until [[min_history:.0f]] months of such forecasts exist the record is too short to mean anything, so the skill is set to zero and the portfolio holds no return views at all. The cell recomputes the series with `robo.forecast` and checks it against the `view_skill` path stored in `backtest.json`.
+
+# %%
+skill = nested.skill
+stored_skill = pd.Series({pd.Timestamp(item["from"]): item["ic"] for item in stored_backtest["view_skill"]})
+assert skill.index.equals(stored_skill.index) and (skill - stored_skill).abs().max() < 2e-6, "The IC path differs from backtest.json"
+print("Check passed: the IC track record equals the view_skill path stored in backtest.json.")
+active = skill[skill > 0]
+first_view_date = active.index[0]
+kf["min_history"] = NESTED_MIN_HISTORY_MONTHS
+kf["first_view_month"] = first_view_date.strftime("%B %Y")
+kf["n_view_free_months"] = int((skill == 0).sum())
+kf["ic_path_mean"], kf["ic_path_min"], kf["ic_path_max"] = float(active.mean()), float(active.min()), float(active.max())
+kf["ic_path_first"], kf["ic_path_last"] = float(active.iloc[0]), float(skill.iloc[-1])
+kf["ic_path_negative"] = int((skill < 0).sum())
+display(style.table_style(pd.DataFrame({"Track-record IC": skill.groupby(skill.index.year).last()}).T, "{:.3f}"))
+
+fig, ax = plt.subplots(figsize=(10.5, 3.9))
+ax.axvspan(skill.index[0], first_view_date, color=style.GRID, lw=0)
+ax.text(skill.index[0] + (first_view_date - skill.index[0]) / 2, 0.16, f"No views: fewer than\n{NESTED_MIN_HISTORY_MONTHS} months of record",
+        ha="center", va="top", fontsize=8, color=style.GREY)
+ax.step(skill.index, skill, where="post", color=style.INK, lw=1.8, label="Track record known at the date (sizes the views)")
+ax.axhline(0, color=style.CHARCOAL, lw=0.8)
+ax.axhline(kf["ic_selected"], color=style.GREY, lw=0.9, ls="--", label=f"Full-period IC of the selected model, {kf['ic_selected']:.3f} (hindsight)")
+ax.legend(loc="upper right", fontsize=8)
+ax.set_ylim(-0.01, 0.17)
+ax.set_title("Mean rank IC of the return model in force, known at each rebalance date")
+style.headline(fig, f"The skill that sizes the views: zero for {kf['n_view_free_months']:.0f} months, then {kf['ic_path_mean']:.2f} on average, never negative")
+style.save(fig, "ml_view_skill_path")
+plt.show()
+
+# %% [markdown]
+# The record is zero for the first [[min_history:.0f]] months, before any model has a track record, so the portfolio holds no return views in 2012 and 2013. The first views appear in [[first_view_month]] at [[ic_path_first:.3f]], when the threshold is reached and gradient boosting is the model in force. From then on the record stays between [[ic_path_min:.3f]] and [[ic_path_max:.3f]] (mean [[ic_path_mean:.3f]], last value [[ic_path_last:.3f]]). It was never negative in this sample ([[ic_path_negative:.0f]] months), so the safeguard that switches the views off when skill turns negative never had to act in the backtest (unit tests cover it). A small positive number is what the evidence supports: a skill of about 0.08 is a real but thin ranking ability.
+#
+# ### What this means for Harbour
+#
+# The backtest of notebook 03 uses this machinery end to end: models chosen at each refit from earlier results only, and views sized by the track record above. That removes hindsight from the choice of forecaster, at a measurable price ([[nested_qlike_cost:.4f]] of QLIKE for volatility; an IC of [[nested_ic:.3f]] instead of [[ic_selected:.3f]] for returns, because the first two years run on the historical mean). The price is the right one to pay: a number that is a little worse but honest is worth more to a client and to a regulator than a better one that peeked.
+
+# %% [markdown]
+# ## 6. From forecast to view: sizing the tilt by skill
+#
+# A forecast becomes an expected return only if its *size* means something, and the return model's size estimates do not: their out-of-sample R-squared against the historical mean is negative, so in squared error they sit further from what happened than a plain average does. Harbour's first two designs nevertheless fed the raw forecasts (12 x the monthly prediction) into Black-Litterman. Measured over the whole backtest (cell below), the raw views averaged [[bt_mean_abs_raw_tilt:.1%]] a year away from the market-implied returns, [[raw_tilt_to_prior:.1f]] times the size of the prior they were meant to adjust (mean absolute prior [[bt_mean_abs_prior:.1%]]). After Black-Litterman at 25% confidence they still moved the expected returns by [[bt_shift_raw:.1%]] a year, [[bt_shift_raw_to_prior:.1f]] times the prior: a noisy signal rather than a gentle tilt.
+#
+# Version 3 keeps what the model has shown it can do, a modest *ranking*, and sets the size by demonstrated skill, using Grinold and Kahn's rule (*Active Portfolio Management*, 2nd ed., 2000):
+#
+# `alpha_i = IC x volatility_i x z_i`
+#
+# * `z_i` is the model's forecast for asset i expressed as a standardised score across the 14 ETFs (12 x forecast / volatility, standardised, clipped to plus or minus 3);
+# * `volatility_i` is the ML volatility forecast, which puts the tilt back into units of return and makes a 1% monthly forecast count for more on a bond fund than on an emerging-market fund;
+# * `IC` is the track record of section 5. An IC of 0.08 means a one-standard-deviation signal moves an asset's expected return by 8% of its volatility; with zero or negative skill there is no tilt at all.
+#
+# The views are the equilibrium prior plus alpha, and they enter Black-Litterman at 25% confidence as before. The cells below compare the two rules over the whole backtest, and then on today's data.
+
+# %%
+rebalance_dates, _ = backtest_window(prices.index, nested.predictions)
+tilt_rows = {}
+for date in rebalance_dates:
+    snap = snapshot_at(date, prices, macro, nested.predictions, nested.skill)
+    prior_then = equilibrium_prior(snap.lw_cov)
+    tilt_rows[date] = {"Prior": prior_then.abs().mean(), "Raw views, v2": (snap.views - prior_then).abs().mean(),
+                       "Skill-scaled views, v3": (snap.skilled_views - prior_then).abs().mean(),
+                       "Posterior shift, raw views": (black_litterman(prior_then, snap.lw_cov, snap.views, VIEW_CONFIDENCE) - prior_then).abs().mean(),
+                       "Posterior shift, skill-scaled": (black_litterman(prior_then, snap.lw_cov, snap.skilled_views, VIEW_CONFIDENCE) - prior_then).abs().mean()}
+tilts = pd.DataFrame(tilt_rows).T
+tilts.index = pd.DatetimeIndex(tilts.index)
+live_months = tilts.index >= first_view_date
+kf["bt_mean_abs_prior"] = float(tilts["Prior"].mean())
+kf["bt_mean_abs_raw_tilt"] = float(tilts["Raw views, v2"].mean())
+kf["raw_tilt_to_prior"] = kf["bt_mean_abs_raw_tilt"] / kf["bt_mean_abs_prior"]
+kf["bt_mean_abs_alpha"] = float(tilts.loc[live_months, "Skill-scaled views, v3"].mean())
+kf["bt_shift_raw"] = float(tilts["Posterior shift, raw views"].mean())
+kf["bt_shift_skilled"] = float(tilts.loc[live_months, "Posterior shift, skill-scaled"].mean())
+kf["bt_shift_raw_to_prior"] = kf["bt_shift_raw"] / kf["bt_mean_abs_prior"]
+display(style.table_style(pd.DataFrame({"All rebalance dates": tilts.mean(), f"Dates with views (from {first_view_date:%b %Y})": tilts[live_months].mean()}).T, "{:.2%}"))
+
+fig, ax = plt.subplots(figsize=(10.5, 4.0))
+ax.plot(tilts.index, tilts["Raw views, v2"], color=style.BENCH[1], lw=1.2, label="Raw views at face value (v2): |view - prior|")
+ax.plot(tilts.index, tilts["Skill-scaled views, v3"], color=style.INK, lw=1.6, label="Skill-scaled views (v3): |alpha|")
+ax.plot(tilts.index, tilts["Prior"], color=style.CHARCOAL, lw=1.0, ls="--", label="Market-implied prior: |prior|")
+style.percent_axis(ax)
+ax.legend(loc="upper right")
+ax.set_title("Average absolute size across the 14 ETFs, annual return units, at each rebalance date")
+style.headline(fig, f"Skill scaling shrinks the average tilt from {kf['bt_mean_abs_raw_tilt']:.1%} to {kf['bt_mean_abs_alpha']:.2%} a year, below the prior itself ({kf['bt_mean_abs_prior']:.1%})")
+style.save(fig, "ml_view_tilt_size")
+plt.show()
+
+# %% [markdown]
+# Now today's portfolio. The next cell builds the Balanced core from the live forecasts under both rules and at several confidence levels, and then checks the result against what the app itself serves (`robo.advisor.build_portfolio`).
+
+# %%
+def live_inputs() -> dict:
+    """Today's inputs to the portfolio: Ledoit-Wolf covariance, ML-volatility covariance and the ML forecasts."""
+    live = forecast(prices, macro)
+    daily = daily_returns(prices).tail(COV_LOOKBACK_DAYS)
+    lw_cov = ledoit_wolf_cov(daily, TRADING_DAYS)
+    sd = np.sqrt(np.diag(lw_cov))
+    correlation = lw_cov / np.outer(sd, sd)
+    return {"live": live, "lw_cov": lw_cov, "ml_cov": cov_from_vol_and_corr(live["vol"], correlation)}
+
+
+inputs = live_inputs()
+live = inputs["live"]
+live_ic = return_model_ic(panel, live["asof"], live["selected"]["ret"])
+live_prior = equilibrium_prior(inputs["lw_cov"])
+raw_views = live["views"]
+skilled_views = skill_scaled_views(live_prior, raw_views / MONTHS, live["vol"], live_ic)
+alpha = skilled_views - live_prior
+BALANCED_TARGET = 0.10
+
+
+def balanced_core(views: pd.Series, confidence: float) -> pd.Series:
+    """The Balanced strategic core (before the risk overlay) for a set of views and a confidence."""
+    return harbour_construction(inputs["lw_cov"], inputs["ml_cov"], views, confidence, BALANCED_TARGET).core
+
+
+variants = {"No return views": balanced_core(raw_views, 0.0),
+            f"Skill-scaled views, {VIEW_CONFIDENCE:.0%} confidence (Harbour v3)": balanced_core(skilled_views, VIEW_CONFIDENCE),
+            "Skill-scaled views, 100% confidence": balanced_core(skilled_views, 1.0),
+            f"Raw views, {VIEW_CONFIDENCE:.0%} confidence (v2)": balanced_core(raw_views, VIEW_CONFIDENCE),
+            "Raw views, 100% confidence": balanced_core(raw_views, 1.0)}
+core_weights = pd.DataFrame(variants)
+names = list(variants)
+display(style.table_style(core_weights.loc[core_weights.max(axis=1) > 0.001], "{:.1%}"))
+v3_build = harbour_construction(inputs["lw_cov"], inputs["ml_cov"], skilled_views, VIEW_CONFIDENCE, BALANCED_TARGET)
+mechanism = pd.DataFrame({"Prior (excess return)": v3_build.prior, "Alpha": alpha, "Posterior": v3_build.posterior,
+                          "Core, no views": variants[names[0]], "Core, v3": variants[names[1]]})
+display(style.table_style(mechanism, {"Prior (excess return)": "{:+.2%}", "Alpha": "{:+.2%}", "Posterior": "{:+.2%}",
+                                      "Core, no views": "{:.1%}", "Core, v3": "{:.1%}"}))
+moved = {name: float((core - variants[names[0]]).abs().sum() / 2) for name, core in variants.items()}
+kf["live_asof"] = live["asof"].strftime("%d %b %Y")
+kf["live_ic"] = live_ic
+kf["live_mean_abs_raw_tilt"] = float((raw_views - live_prior).abs().mean())
+kf["live_mean_abs_alpha"] = float(alpha.abs().mean())
+kf["live_top_alpha_ticker"], kf["live_top_alpha"] = str(alpha.idxmax()), float(alpha.max())
+kf["live_bottom_alpha_ticker"], kf["live_bottom_alpha"] = str(alpha.idxmin()), float(alpha.min())
+kf["moved_skilled_25"], kf["moved_skilled_100"] = moved[names[1]], moved[names[2]]
+kf["prior_equity_spread"] = float(v3_build.prior["SPY"] - v3_build.prior["AGG"])
+kf["alpha_equity_spread"] = float(alpha["SPY"] - alpha["AGG"])
+kf["spread_change"] = kf["alpha_equity_spread"] / kf["prior_equity_spread"]
+kf["shy_core_v3"], kf["agg_core_none"] = float(variants[names[1]]["SHY"]), float(variants[names[0]]["AGG"])
+kf["equity_core_none"] = float(variants[names[0]][["SPY", "IWM", "EFA", "EEM", "EWH", "VNQ"]].sum())
+kf["equity_core_v3"] = float(variants[names[1]][["SPY", "IWM", "EFA", "EEM", "EWH", "VNQ"]].sum())
+kf["moved_raw_25"], kf["moved_raw_100"] = moved[names[3]], moved[names[4]]
+
+# The app and the notebook must agree: same IC, same tilts, same core.
+portfolio = build_portfolio(level=3)
+app_alpha = pd.Series({h["ticker"]: h["ml_alpha"] for h in portfolio["holdings"]}).reindex(list(TICKERS))
+app_core = pd.Series({h["ticker"]: h["core_weight"] for h in portfolio["holdings"]}).reindex(list(TICKERS))
+assert abs(portfolio["method"]["view_skill_ic"] - live_ic) < 2e-6
+assert float((app_alpha - alpha).abs().max()) < 2e-6 and float((app_core - variants[names[1]]).abs().max()) < 2e-6
+print("Check passed: the IC, the tilts and the Balanced core above equal what /api/portfolio serves.")
+
+# %%
+fig, (ax_alpha, ax_core) = plt.subplots(1, 2, figsize=(13, 4.4), gridspec_kw={"width_ratios": [1, 1.35]})
+order = list(alpha.sort_values().index)
+raw_tilt = (raw_views - live_prior).reindex(order)
+ax_alpha.barh(np.arange(len(order)) + 0.2, raw_tilt, height=0.38, color=style.BENCH[2], label="Raw view - prior (v2)")
+ax_alpha.barh(np.arange(len(order)) - 0.2, alpha.reindex(order), height=0.38, color=style.INK, label=f"Skill-scaled alpha (v3), IC {live_ic:.3f}")
+ax_alpha.set_yticks(range(len(order)), order, fontsize=8)
+ax_alpha.axvline(0, color=style.CHARCOAL, lw=0.8)
+style.percent_axis(ax_alpha, axis="x")
+ax_alpha.grid(axis="y", visible=False)
+ax_alpha.grid(axis="x")
+ax_alpha.legend(loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=1, fontsize=8)
+ax_alpha.set_title(f"Return tilt per ETF, annual, {kf['live_asof']}")
+
+core_table = core_weights.T.rename(index={n: f"{n}\nmoves {moved[n]:.0%} of the core" for n in names})
+shown = style.stack_weights(ax_core, core_table)
+ax_core.set_title(f"Balanced strategic core (10% volatility budget), {kf['live_asof']}")
+ax_core.legend(ncol=len(shown), loc="upper center", bbox_to_anchor=(0.5, -0.08), fontsize=8, handlelength=1.2, columnspacing=0.9)
+style.headline(fig, f"A tilt averaging {kf['live_mean_abs_alpha']:.2%} a year still moves {kf['moved_skilled_25']:.0%} of the Balanced core: the optimiser magnifies small differences")
+style.save(fig, "ml_confidence_tilt")
+plt.show()
+
+# %% [markdown]
+# Today the model's raw views average [[live_mean_abs_raw_tilt:.1%]] away from the market-implied returns. Scaled by the live IC of [[live_ic:.3f]] the average tilt is [[live_mean_abs_alpha:.1%]] a year: the strongest positive is [[live_top_alpha_ticker]] ([[live_top_alpha:+.1%]]) and the strongest negative is [[live_bottom_alpha_ticker]] ([[live_bottom_alpha:+.1%]]). At the default 25% confidence the skill-scaled views move [[moved_skilled_25:.0%]] of the core portfolio away from the no-views solution; the raw views moved [[moved_raw_25:.0%]], and at 100% confidence they would move [[moved_raw_100:.0%]]. Confidence remains a visible, user-adjustable dial in the app, but it now acts on a tilt that has already been sized by evidence.
+#
+# **Why does a tilt averaging under one point a year still move so much of the core?** Because the optimiser's key input is a *difference*. In equilibrium SPY's excess return exceeds AGG's by only [[prior_equity_spread:.2%]]; the tilt adds [[alpha_equity_spread:.2%]] to that spread, a change of [[spread_change:.0%]] in the one number that decides how the risk budget is split between stocks and bonds. The maximum-return optimiser answers by spending more of the budget on equities (stocks and real estate rise from [[equity_core_none:.0%]] to [[equity_core_v3:.0%]] of the core) and, because the budget is then used up, by replacing the bond funds that carry duration risk (AGG alone was [[agg_core_none:.0%]]) with the nearly riskless short-term Treasury fund SHY ([[shy_core_v3:.0%]]). This is the corner-solution instability of Markowitz optimisation (Michaud, 1989) in a milder form. The overlay and the 5-point band exist for the same reason, and notebook 03 measures what is left of the churn.
+#
+# **An honest assessment.** Scaling by skill removes the failure it was designed for: the views no longer dwarf the prior. It did not make the views pay in this sample. In the backtest (net of costs, notebook 03) the Balanced portfolio has a Sharpe ratio of [[bt_sharpe_default:.2f]] with skill-scaled views, [[bt_sharpe_v2:.2f]] with raw views (v2) and [[bt_sharpe_full:.2f]] with skill-scaled views at full confidence, against [[bt_sharpe_none:.2f]] with the return views switched off; average one-way turnover is [[bt_turnover_default:.0%]], [[bt_turnover_v2:.0%]] and [[bt_turnover_none:.0%]] for skill-scaled views, raw views and no views. A real but thin ranking ability (IC [[live_ic:.2f]]) is not enough to pay for the trading it induces. The views stay in the product as a transparent, small, adjustable tilt, and the finding is reported as it is; notebook 03 shows where the difference between the designs comes from.
+
+# %%
+by_key = {s["key"]: s for s in stored_backtest["strategies"]}
+kf["bt_sharpe_default"], kf["bt_turnover_default"] = by_key["robo_3"]["metrics"]["sharpe"], by_key["robo_3"]["metrics"]["avg_turnover"]
+kf["bt_sharpe_v2"], kf["bt_turnover_v2"] = by_key["abl_v2"]["metrics"]["sharpe"], by_key["abl_v2"]["metrics"]["avg_turnover"]
+kf["bt_sharpe_full"] = by_key["abl_conf_100"]["metrics"]["sharpe"]
+kf["bt_sharpe_none"], kf["bt_turnover_none"] = by_key["abl_no_views"]["metrics"]["sharpe"], by_key["abl_no_views"]["metrics"]["avg_turnover"]
+
+# %% [markdown]
+# ### What this means for Harbour
+#
+# The return model is statistically distinguishable from noise ([[ic_selected:.3f]] IC, t = [[ic_t_selected:.1f]]) but economically weak (R-squared [[r2_oos_selected:.1%]] against the historical mean, hit rate [[hit_selected:.1%]] against [[hit_hist_mean:.1%]] for the baseline). The architecture reflects that in four ways. Return forecasts are never used as expected returns: they only rank the assets. The size of the tilt comes from the IC the model has demonstrated out of sample at each date (alpha = IC x volatility x score), so a model with no track record has no say, and in the first [[n_view_free_months:.0f]] months of the backtest it has none. The tilt is blended with a market-implied prior at a low, visible confidence. And the risk side, where ML is strong, is given the more important job.
+
+# %% [markdown]
+# ## 7. What machine learning does in Harbour
 #
 # | Question | Answer from this notebook | Role in the product |
 # |---|---|---|
 # | Is volatility predictable? | Yes: QLIKE [[qlike_gain_vs_naive:.0%]] below naive, [[qlike_gain_vs_ewma:.0%]] below EWMA, held in stressed markets | Drives the risk overlay that keeps the portfolio inside the client's volatility budget |
-# | Does ML beat a simple EWMA? | Statistically yes (Diebold-Mariano t = [[dm_vs_ewma:.1f]]) but by a modest margin | EWMA is kept as a challenger in the backtest ablation |
-# | Are returns predictable? | Only weakly: IC [[ic_selected:.3f]], out-of-sample R-squared [[r2_oos_selected:.1%]] | Used as Black-Litterman views at [[view_confidence:.0%]] confidence, user-adjustable |
-# | Is the evaluation honest? | Leak-free features, walk-forward training, and model choice repeated out of sample | The backtest in notebook 03 uses the nested path |
+# | Does ML beat a simple EWMA? | Slightly, not significantly: QLIKE [[qlike_gain_vs_ewma:.0%]] lower, Diebold-Mariano t = [[dm_vs_ewma:.1f]] | EWMA is kept as a challenger in the backtest ablation |
+# | Are returns predictable? | Only weakly: IC [[ic_selected:.3f]], out-of-sample R-squared [[r2_oos_selected:.1%]] | Tilts sized by the model's own IC (alpha = IC x volatility x score, none for the first [[n_view_free_months:.0f]] months), then Black-Litterman at [[view_confidence:.0%]] confidence, user-adjustable |
+# | Is the evaluation honest? | Leak-free features, walk-forward training, model choice and skill measured out of sample | The backtest in notebook 03 uses the nested path and the IC track record |
 # | What can go wrong? | Shocks that arrive without warning; return skill that comes and goes | Overlay reacts within a month; confidence stays low; limitations are disclosed |
 
 # %%

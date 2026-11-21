@@ -12,8 +12,10 @@ import { dec, groupDigits, hkd, parseAmount, pct, utcStamp } from "../lib/format
 import { navigateTo } from "../nav";
 import { BlackLittermanPanel, ClassAllocationPanel, HoldingsPanel } from "./portfolio/HoldingsPanels";
 import { FrontierPanel, ProjectionPanel } from "./portfolio/ChartPanels";
+import { OverlayPanel } from "./portfolio/OverlayPanel";
 
 const DEFAULT_AMOUNT = 100_000;
+/** The weight on the model's return forecasts that Harbour recommends; it mirrors `VIEW_CONFIDENCE` in the backend configuration. */
 const DEFAULT_CONFIDENCE = 0.25;
 const MAX_AMOUNT = 1_000_000_000;
 
@@ -26,18 +28,20 @@ const LEVELS = [
 ];
 
 const CONFIDENCES = [
-  { value: 0, label: "0" },
-  { value: 0.25, label: "0.25" },
-  { value: 0.5, label: "0.5" },
-  { value: 1, label: "1.0" },
+  { value: 0, label: "0%" },
+  { value: 0.25, label: "25%" },
+  { value: 0.5, label: "50%" },
+  { value: 1, label: "100%" },
 ];
 
 /**
  * The recommended portfolio for a risk level.
  *
- * The level, the amount and the weight given to the model's return forecasts
- * are inputs; the optimiser answers with weights, expected risk and return,
- * and a simulated ten-year range.
+ * The level and the amount are inputs; the optimiser answers with weights,
+ * expected risk and return, and a simulated ten-year range. The weight given to
+ * the model's return forecasts is a sensitivity control: it shows how much the
+ * answer depends on the forecasts, and any value other than the recommended one
+ * is labelled as a non-standard run.
  */
 export function PortfolioView({ store }: { store: ProfileStore }) {
   const suitable = store.state.demoLevel === null ? (store.state.result?.level ?? null) : null;
@@ -45,9 +49,12 @@ export function PortfolioView({ store }: { store: ProfileStore }) {
   const [amount, setAmount] = useState(DEFAULT_AMOUNT);
   const [confidence, setConfidence] = useState(DEFAULT_CONFIDENCE);
 
+  // A level taken from the questionnaire is linked to that assessment in the audit log; a level picked by hand is not.
+  const profileId = store.state.demoLevel === null ? (store.state.result?.profile_id ?? null) : null;
+
   const remote = useRemote(
-    (signal) => fetchPortfolio({ level, amount, target_vol: null, view_confidence: confidence }, signal),
-    [level, amount, confidence],
+    (signal) => fetchPortfolio({ level, amount, target_vol: null, view_confidence: confidence, profile_id: profileId }, signal),
+    [level, amount, confidence, profileId],
   );
 
   return (
@@ -66,6 +73,11 @@ export function PortfolioView({ store }: { store: ProfileStore }) {
         confidence={confidence}
         onConfidence={setConfidence}
       />
+      {confidence !== DEFAULT_CONFIDENCE && (
+        <Notice tone="neutral">
+          <p>This is not Harbour&apos;s recommendation; it is recorded as a non-standard run.</p>
+        </Notice>
+      )}
       <RemoteView remote={remote} label="the portfolio">
         {(portfolio) => <PortfolioBody portfolio={portfolio} />}
       </RemoteView>
@@ -174,13 +186,13 @@ function Inputs({ level, onLevel, amount, onAmount, confidence, onConfidence }: 
         <div className="field">
           <Segmented
             name="view-confidence"
-            legend="How much weight to give the model's return forecasts"
+            legend={`Sensitivity: weight given to the model's return forecasts (the recommendation uses ${pct(DEFAULT_CONFIDENCE, 0)})`}
             showLegend
             value={confidence}
             options={CONFIDENCES}
             onChange={onConfidence}
           />
-          <p className="field-help">0 ignores the forecasts and relies on market-implied returns. 1.0 relies on them fully. The default is 0.25.</p>
+          <p className="field-help">0% ignores the forecasts and relies on market-implied returns; 100% relies on them in full. Use it to see how much the answer depends on the forecasts.</p>
         </div>
       </div>
     </Panel>
@@ -188,7 +200,6 @@ function Inputs({ level, onLevel, amount, onAmount, confidence, onConfidence }: 
 }
 
 function PortfolioBody({ portfolio }: { portfolio: PortfolioResponse }) {
-  const stamp = portfolio.timestamp_utc ? utcStamp(portfolio.timestamp_utc) : "time not recorded";
   return (
     <div className="stack">
       <Panel
@@ -207,6 +218,7 @@ function PortfolioBody({ portfolio }: { portfolio: PortfolioResponse }) {
         </StatRow>
       </Panel>
 
+      <OverlayPanel portfolio={portfolio} />
       <HoldingsPanel portfolio={portfolio} />
       <ClassAllocationPanel byClass={portfolio.by_class} />
       <FrontierPanel portfolio={portfolio} />
@@ -224,8 +236,12 @@ function PortfolioBody({ portfolio }: { portfolio: PortfolioResponse }) {
             <dd>{portfolio.method.expected_returns}</dd>
           </div>
           <div>
-            <dt>Forecast weight</dt>
-            <dd className="num">{dec(portfolio.method.view_confidence)}</dd>
+            <dt>Weight on the return forecasts</dt>
+            <dd className="num">{pct(portfolio.method.view_confidence, 0)}</dd>
+          </div>
+          <div>
+            <dt>Skill of the return forecasts (IC)</dt>
+            <dd className="num">{dec(portfolio.method.view_skill_ic, 3)}</dd>
           </div>
           <div>
             <dt>Uncertainty of market-implied returns (tau)</dt>
@@ -240,12 +256,19 @@ function PortfolioBody({ portfolio }: { portfolio: PortfolioResponse }) {
             <dd className="num">{pct(portfolio.method.max_weight, 0)}</dd>
           </div>
           <div>
+            <dt>Rebalancing band</dt>
+            <dd>
+              A held portfolio is traded back to target only when some ETF is more than{" "}
+              <span className="num">{Math.round(portfolio.method.rebalance_band * 100)}</span> percentage points away from it. A new recommendation is not banded.
+            </dd>
+          </div>
+          <div>
             <dt>Currency</dt>
             <dd>Amounts are shown in HK dollars. The ETFs are priced in US dollars, and the HK dollar peg is assumed to hold.</dd>
           </div>
         </dl>
         <p className="audit num">
-          Recorded for audit: {portfolio.advice_id} at {stamp}, model version {portfolio.method.model_version}
+          Recorded for audit: {portfolio.advice_id} at {utcStamp(portfolio.timestamp_utc)}, model version {portfolio.method.model_version}
         </p>
       </Panel>
     </div>

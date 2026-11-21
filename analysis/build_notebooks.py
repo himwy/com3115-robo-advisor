@@ -26,6 +26,7 @@ import argparse
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import nbformat
@@ -38,6 +39,7 @@ NOTEBOOKS = ("01_data_and_eda", "02_ml_forecasting", "03_portfolio_and_backtest"
 
 FINDINGS_MIME = "application/vnd.harbour.findings+json"   # same constant as style.FINDINGS_MIME
 EXECUTION_TIMEOUT_SECONDS = 1800
+WRITE_ATTEMPTS = 5
 CELL_MARKER = re.compile(r"^# %%(?P<markdown> \[markdown\])?\s*$")
 PLACEHOLDER = re.compile(r"\[\[(?P<key>\w+)(?::(?P<spec>[^\]]+))?\]\]")
 
@@ -45,6 +47,19 @@ PLACEHOLDER = re.compile(r"\[\[(?P<key>\w+)(?::(?P<spec>[^\]]+))?\]\]")
 # ---------------------------------------------------------------------------
 # Source file -> notebook
 # ---------------------------------------------------------------------------
+
+def write_notebook(notebook: NotebookNode, path: Path) -> None:
+    """Save a notebook.  On Windows a file that was just written by the kernel can be held for a moment by
+    the virus scanner or indexer, so a refused write is retried a few times before giving up."""
+    for attempt in range(1, WRITE_ATTEMPTS + 1):
+        try:
+            nbformat.write(notebook, path)
+            return
+        except OSError:
+            if attempt == WRITE_ATTEMPTS:
+                raise
+            time.sleep(attempt)
+
 
 def _uncomment(lines: list[str]) -> str:
     """Text of a markdown cell: drop the leading ``# `` that makes each line a comment."""
@@ -144,7 +159,7 @@ def finish_notebook(path: Path) -> int:
         replaced += len(PLACEHOLDER.findall(cell.source))
         cell.source = fill_placeholders(cell.source, findings)
     nbformat.validate(notebook)
-    nbformat.write(notebook, path)
+    write_notebook(notebook, path)
     return replaced
 
 
@@ -161,7 +176,7 @@ def main(argv: list[str] | None = None) -> None:
     names = [n for n in NOTEBOOKS if not args.only or n[:2] in args.only]
     for name in names:
         path = ANALYSIS_DIR / f"{name}.ipynb"
-        nbformat.write(build_notebook(name), path)
+        write_notebook(build_notebook(name), path)
         print(f"wrote {path.name}", flush=True)
         if args.no_execute:
             continue

@@ -86,12 +86,17 @@ export interface Holding {
   /** Final weight, after the risk overlay. */
   weight: number;
   /** Weight of the strategic core, before the risk overlay. */
-  core_weight?: number;
+  core_weight: number;
   /** Currency amount allocated to this holding. */
   amount: number;
   /** Equilibrium (market-implied) total return. */
   prior_return: number;
-  /** The machine-learning forecast of total return. */
+  /**
+   * Annual tilt the machine-learning forecast adds to the equilibrium return: IC x volatility x score, so it is zero
+   * when the return model has shown no skill.
+   */
+  ml_alpha: number;
+  /** The view handed to Black-Litterman, as a total return: equilibrium return plus `ml_alpha`. */
   ml_view: number;
   /** Black-Litterman blend of prior and view. */
   posterior_return: number;
@@ -134,11 +139,13 @@ export interface MethodNotes {
   covariance: string;
   expected_returns: string;
   view_confidence: number;
+  /** Mean rank IC of the selected return model over its walk-forward: the skill that sizes the views. */
+  view_skill_ic: number;
   tau: number;
   risk_aversion: number;
   max_weight: number;
   /** Rebalancing band as a fraction of the portfolio (0.05 = five percentage points). */
-  rebalance_band?: number;
+  rebalance_band: number;
   model_version: string;
 }
 
@@ -161,8 +168,8 @@ export interface Overlay {
 
 export interface PortfolioResponse {
   advice_id: string;
-  /** Optional: the contract lists no timestamp, so the client falls back to the time it received the response. */
-  timestamp_utc?: string;
+  /** When the recommendation was issued, as recorded in the audit log. */
+  timestamp_utc: string;
   asof: string;
   level: number;
   profile_name: string;
@@ -178,7 +185,7 @@ export interface PortfolioResponse {
   profile_points: ProfilePoint[];
   asset_points: AssetPoint[];
   projection: Projection;
-  overlay?: Overlay;
+  overlay: Overlay;
   method: MethodNotes;
 }
 
@@ -206,6 +213,12 @@ export interface Strategy {
   label: string;
   group: StrategyGroup;
   target_vol: number | null;
+  /** One sentence on how the strategy is built. */
+  description: string;
+  /** Share of rebalance dates on which the risk overlay de-risked; only strategies with an overlay have it. */
+  overlay_share?: number;
+  /** Average share of the core that was kept (1 means never de-risked); only strategies with an overlay have it. */
+  avg_scale?: number;
   metrics: StrategyMetrics;
   /** Growth of 1.0, aligned to `BacktestResponse.dates`. */
   equity: number[];
@@ -229,17 +242,27 @@ export interface ModelChoice {
   ret: string;
 }
 
+/** Demonstrated skill of the return model in force: its mean rank IC on out-of-sample forecasts dated before `from`. */
+export interface ViewSkillPoint {
+  from: string;
+  ic: number;
+}
+
 export interface BacktestResponse {
   generated_at_utc: string;
   start: string;
   end: string;
   cost_bps: number;
   view_confidence: number;
+  /** Rebalancing band as a fraction of the portfolio (0.05 = five percentage points). */
+  rebalance_band: number;
   dates: string[];
   strategies: Strategy[];
   risk_targeting: RiskTargetRow[];
-  /** Present when the backtest records its yearly model choices; older cached files may not have it. */
-  model_selection?: ModelChoice[];
+  /** The yearly model choices the backtest made. */
+  model_selection: ModelChoice[];
+  /** One entry per monthly rebalance; the IC is 0 until the model has 24 months of out-of-sample history. */
+  view_skill: ViewSkillPoint[];
 }
 
 /* ---------- Market ---------- */

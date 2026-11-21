@@ -35,5 +35,11 @@ Charts have no grid and no animation. Values are read from a flat hover readout,
 ## Notes on behaviour
 
 - Portfolio responses are cached for the browser session, because the API writes an audit record for every call and re-visiting a view should not create another record.
-- The sentences under the backtest ablation table are computed from the numbers returned by the API, so they stay correct when the backtest is re-run.
+- The sentences on the Backtest page (the three design versions, the ablations and the skill of the return forecasts) are computed from the numbers returned by the API, so they stay correct when the backtest is re-run.
+- The weight on the return forecasts is a sensitivity control. Any value other than the recommended 25% is labelled as a non-standard run, and the server records it as one.
+- A portfolio request carries the `profile_id` of the saved questionnaire result, so the audit log can link the advice to the assessment it followed.
 - The page works without `localStorage`; it only loses the saved answers.
+
+## Checks
+
+`backend/tests/test_e2e.py` reads every API payload as the interfaces in `src/api/types.ts` (so a renamed or dropped field fails a test), and, with `HARBOUR_E2E=1`, drives the built app in Chromium through the questionnaire and every view and fails on any console error. `scripts/screenshots.py` takes the pictures in `docs/screenshots/`.

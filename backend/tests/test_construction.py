@@ -17,7 +17,7 @@ import pytest
 from robo import construction as cn
 from robo.config import MAX_WEIGHT, OVERLAY_ASSET, REBALANCE_BAND, REFERENCE_WEIGHTS, RISK_AVERSION, TICKERS
 from robo.data import daily_returns
-from robo.optimizer import cov_from_vol_and_corr, ledoit_wolf_cov, max_return_for_vol
+from robo.optimizer import black_litterman, cov_from_vol_and_corr, ledoit_wolf_cov, max_return_for_vol
 
 TARGETS = [0.04, 0.07, 0.10, 0.13, 0.16]
 VOL_MULTIPLIERS = [0.5, 1.0, 1.6, 2.5]            # forecast volatility relative to the trailing estimate
@@ -195,6 +195,160 @@ def test_the_overlay_asset_must_be_in_the_universe(lw, views):
     smaller = lw.drop(index=SHY, columns=SHY)
     with pytest.raises(ValueError, match="overlay asset"):
         cn.harbour_construction(smaller, smaller, views.drop(SHY), 0.25, 0.10)
+
+
+# ------------------------------------------------------------------ skill-scaled views
+
+@pytest.fixture(scope="module")
+def prior(lw) -> pd.Series:
+    return cn.equilibrium_prior(lw)
+
+
+@pytest.fixture(scope="module")
+def signal(lw) -> tuple[pd.Series, pd.Series]:
+    """Monthly return forecasts and annual volatility forecasts of the size the models give, fixed by a seed."""
+    rng = np.random.default_rng(23)
+    ret_pred = pd.Series(rng.normal(0.004, 0.012, len(lw)), index=lw.index)
+    vol = pd.Series(rng.uniform(0.05, 0.30, len(lw)), index=lw.index)
+    return ret_pred, vol
+
+
+def standardised(views: pd.Series, prior: pd.Series, vol: pd.Series, ic: float) -> pd.Series:
+    """Undo ``alpha = ic x vol x z`` to read the z-scores the function used."""
+    return (views - prior) / (ic * vol)
+
+
+def test_the_equilibrium_prior_is_risk_aversion_times_covariance_times_reference_weights(lw, prior):
+    expected = RISK_AVERSION * (lw @ pd.Series(REFERENCE_WEIGHTS).reindex(lw.index))
+    np.testing.assert_allclose(prior.to_numpy(), expected.to_numpy(), rtol=1e-12)
+    assert list(prior.index) == list(TICKERS)
+
+
+@pytest.mark.parametrize("ic", [0.0, -0.01, -0.2])
+def test_a_forecaster_without_skill_earns_no_tilt_so_the_views_are_the_prior(prior, signal, ic):
+    ret_pred, vol = signal
+    pd.testing.assert_series_equal(cn.skill_scaled_views(prior, ret_pred, vol, ic), prior, rtol=0, atol=0, check_names=False)
+
+
+def test_forecasts_that_rank_nothing_give_the_prior_even_with_skill(prior, signal):
+    _, vol = signal
+    flat_forecast = pd.Series(0.004, index=prior.index)
+    constant_vol = pd.Series(0.15, index=prior.index)
+    same_score = vol * 0.5 / 12.0                              # 12 x forecast / vol is 0.5 for every asset
+    for ret_pred, risk in ((flat_forecast, constant_vol), (same_score, vol)):
+        pd.testing.assert_series_equal(cn.skill_scaled_views(prior, ret_pred, risk, 0.08), prior, rtol=0, atol=0,
+                                       check_names=False)
+
+
+def test_the_tilt_is_proportional_to_skill(prior, signal):
+    ret_pred, vol = signal
+    small = cn.skill_scaled_views(prior, ret_pred, vol, 0.03) - prior
+    large = cn.skill_scaled_views(prior, ret_pred, vol, 0.06) - prior
+    assert small.abs().max() > 0.0
+    np.testing.assert_allclose(large.to_numpy(), 2.0 * small.to_numpy(), rtol=1e-12)
+
+
+def test_the_tilt_is_proportional_to_volatility_at_a_given_score(prior, signal):
+    ret_pred, vol = signal
+    base = cn.skill_scaled_views(prior, ret_pred, vol, 0.05) - prior
+    for factor in (0.5, 3.0):          # scaling both leaves 12 x forecast / vol, the score, unchanged
+        scaled = cn.skill_scaled_views(prior, ret_pred * factor, vol * factor, 0.05) - prior
+        np.testing.assert_allclose(scaled.to_numpy(), factor * base.to_numpy(), rtol=1e-12)
+
+
+def test_the_tilt_is_ic_times_volatility_times_the_standardised_score(prior, signal):
+    ret_pred, vol = signal
+    ic = 0.07
+    score = 12.0 * ret_pred / vol
+    z = (score - score.mean()) / score.std(ddof=0)
+    assert z.abs().max() < 3.0                                  # nothing is clipped on this draw
+    expected = prior + ic * vol * z
+    np.testing.assert_allclose(cn.skill_scaled_views(prior, ret_pred, vol, ic).to_numpy(), expected.to_numpy(), rtol=1e-12)
+
+
+def test_the_scores_have_mean_zero_and_unit_spread_across_assets(prior, signal):
+    ret_pred, vol = signal
+    z = standardised(cn.skill_scaled_views(prior, ret_pred, vol, 0.05), prior, vol, 0.05)
+    assert z.mean() == pytest.approx(0.0, abs=1e-12)
+    assert z.std(ddof=0) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_scores_are_clipped_at_three_standard_deviations_in_both_directions(prior):
+    vol = pd.Series(0.10, index=prior.index)
+    for sign in (1.0, -1.0):
+        ret_pred = pd.Series(0.0, index=prior.index)
+        ret_pred.iloc[0] = sign * 0.05                          # one extreme forecast: an unclipped score of +/-3.6
+        z = standardised(cn.skill_scaled_views(prior, ret_pred, vol, 0.05), prior, vol, 0.05)
+        assert z.iloc[0] == pytest.approx(3.0 * sign, abs=1e-12)
+        assert z.abs().max() == pytest.approx(3.0, abs=1e-12) and cn.VIEW_SCORE_CLIP == 3.0
+        np.testing.assert_allclose(z.iloc[1:].to_numpy(), -sign / np.sqrt(len(prior) - 1), rtol=1e-12)
+
+
+def test_only_the_ranking_matters_not_how_loudly_the_model_forecasts(prior, signal):
+    ret_pred, vol = signal
+    quiet = cn.skill_scaled_views(prior, ret_pred, vol, 0.05)
+    loud = cn.skill_scaled_views(prior, ret_pred * 10.0, vol, 0.05)
+    pd.testing.assert_series_equal(quiet, loud, rtol=1e-12, atol=1e-15)
+
+
+def test_a_higher_standardised_forecast_gets_a_larger_tilt_per_unit_of_volatility(prior, signal):
+    ret_pred, vol = signal
+    tilt = (cn.skill_scaled_views(prior, ret_pred, vol, 0.05) - prior) / vol
+    score = 12.0 * ret_pred / vol
+    assert list(tilt.sort_values().index) == list(score.sort_values().index)
+
+
+def test_skill_scaled_views_pull_the_posterior_far_less_than_raw_forecasts_at_the_same_confidence(lw, prior, signal):
+    ret_pred, vol = signal
+    skilled = cn.skill_scaled_views(prior, ret_pred, vol, 0.08)
+    raw = 12.0 * ret_pred
+    pull_skilled = (black_litterman(prior, lw, skilled, 0.25) - prior).abs().sum()
+    pull_raw = (black_litterman(prior, lw, raw, 0.25) - prior).abs().sum()
+    assert 0.0 < pull_skilled < pull_raw / 3.0
+
+
+def test_a_core_built_from_unskilled_views_is_the_no_views_core(lw, prior, signal, views):
+    ret_pred, vol = signal
+    ml = forecast_cov(lw, 1.0)
+    unskilled = cn.harbour_construction(lw, ml, cn.skill_scaled_views(prior, ret_pred, vol, 0.0), 0.25, 0.10)
+    no_views = cn.harbour_construction(lw, ml, views, 0.0, 0.10)
+    pd.testing.assert_series_equal(unskilled.core, no_views.core, rtol=0, atol=1e-12)
+    pd.testing.assert_series_equal(unskilled.posterior, no_views.prior, rtol=0, atol=1e-15, check_names=False)
+
+
+def test_the_result_follows_the_priors_asset_order_whatever_the_order_of_the_forecasts(prior, signal):
+    ret_pred, vol = signal
+    shuffled = np.random.default_rng(3).permutation(len(prior))
+    expected = cn.skill_scaled_views(prior, ret_pred, vol, 0.05)
+    result = cn.skill_scaled_views(prior, ret_pred.iloc[shuffled], vol.iloc[shuffled], 0.05)
+    pd.testing.assert_series_equal(result, expected, rtol=0, atol=1e-15)
+
+
+def test_skill_scaled_views_do_not_modify_their_inputs(prior, signal):
+    ret_pred, vol = signal
+    before = (prior.copy(), ret_pred.copy(), vol.copy())
+    cn.skill_scaled_views(prior, ret_pred, vol, 0.05)
+    for original, after in zip(before, (prior, ret_pred, vol)):
+        pd.testing.assert_series_equal(original, after, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bad_ic", [np.nan, np.inf, -np.inf])
+def test_the_skill_must_be_a_finite_number(prior, signal, bad_ic):
+    ret_pred, vol = signal
+    with pytest.raises(ValueError, match="information coefficient"):
+        cn.skill_scaled_views(prior, ret_pred, vol, bad_ic)
+
+
+def test_forecasts_and_volatilities_must_be_complete_finite_and_positive(prior, signal):
+    ret_pred, vol = signal
+    for broken_pred, broken_vol in (
+        (ret_pred.where(ret_pred.index != "SPY", np.nan), vol),
+        (ret_pred.drop("SPY"), vol),
+        (ret_pred, vol.where(vol.index != "SPY", 0.0)),
+        (ret_pred, vol.where(vol.index != "SPY", np.nan)),
+    ):
+        with pytest.raises(ValueError, match="forecast"):
+            cn.skill_scaled_views(prior, broken_pred, broken_vol, 0.05)
 
 
 # ------------------------------------------------------------------ the overlay scale on small matrices

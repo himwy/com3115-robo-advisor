@@ -27,7 +27,7 @@ PORTFOLIO_KEYS = {
     "projection", "overlay", "method",
 }
 HOLDING_KEYS = {
-    "ticker", "name", "asset_class", "weight", "core_weight", "amount", "prior_return", "ml_view",
+    "ticker", "name", "asset_class", "weight", "core_weight", "amount", "prior_return", "ml_alpha", "ml_view",
     "posterior_return", "ml_vol", "hist_vol", "risk_contribution",
 }
 PROFILE_RESULT_KEYS = {
@@ -186,8 +186,8 @@ def test_portfolio_has_the_documented_shape(balanced):
     assert len(balanced["holdings"]) == 14
     assert all(set(h) == HOLDING_KEYS for h in balanced["holdings"])
     assert set(balanced["method"]) == {
-        "covariance", "expected_returns", "view_confidence", "tau", "risk_aversion", "max_weight", "rebalance_band",
-        "model_version",
+        "covariance", "expected_returns", "view_confidence", "view_skill_ic", "tau", "risk_aversion", "max_weight",
+        "rebalance_band", "model_version",
     }
     assert balanced["method"]["rebalance_band"] == REBALANCE_BAND
     assert set(balanced["overlay"]) == {"core_forecast_vol", "scale", "applied", "into", "explanation"}
@@ -196,6 +196,18 @@ def test_portfolio_has_the_documented_shape(balanced):
     assert all(set(p) == {"ticker", "volatility", "return"} for p in balanced["asset_points"])
     assert set(balanced["projection"]) == {"years", "p5", "p25", "p50", "p75", "p95"}
     assert all(set(c) == {"asset_class", "weight"} for c in balanced["by_class"])
+
+
+def test_the_views_are_tilts_sized_by_the_return_models_skill(balanced):
+    method = balanced["method"]
+    assert method["expected_returns"] == (
+        "Black-Litterman: equilibrium prior + skill-scaled ML views (alpha = IC x volatility x score)"
+    )
+    assert isinstance(method["view_skill_ic"], float) and 0.0 < method["view_skill_ic"] < 0.5
+    for holding in balanced["holdings"]:
+        assert isinstance(holding["ml_alpha"], float)
+        assert holding["ml_view"] == pytest.approx(holding["prior_return"] + holding["ml_alpha"], abs=2e-6)
+    assert max(abs(h["ml_alpha"]) for h in balanced["holdings"]) < 0.10      # a tilt of a few points, not the raw forecast
 
 
 def test_portfolio_weights_are_valid_and_the_forecast_volatility_stays_within_the_budget(balanced):
@@ -447,6 +459,16 @@ def test_nan_and_infinity_in_a_results_file_are_sent_as_null(client, tmp_path, m
     assert response.status_code == 200
     assert response.json() == {"values": [1.0, None, None, None, 0.123457]}
     assert "NaN" not in response.text and "Infinity" not in response.text
+
+
+def test_the_committed_backtest_has_the_view_skill_path_and_both_earlier_designs(client):
+    """Reads the real file when it exists (it is committed); skipped on a fresh checkout without it."""
+    if not api.BACKTEST_JSON.exists():
+        pytest.skip("data/cache/backtest.json has not been generated")
+    body = client.get("/api/backtest").json()
+    assert body["view_skill"][0] == {"from": "2012-03-31", "ic": 0.0}
+    assert all(set(item) == {"from", "ic"} for item in body["view_skill"])
+    assert {"abl_v1", "abl_v2"} <= {strategy["key"] for strategy in body["strategies"]}
 
 
 def test_the_committed_model_evaluation_has_the_documented_shape(client):

@@ -127,7 +127,7 @@ export const api = {
 const portfolioCache = new Map<string, PortfolioResponse>();
 
 function cacheKey(body: PortfolioRequest): string {
-  return JSON.stringify([body.level, body.amount, body.target_vol, body.view_confidence]);
+  return JSON.stringify([body.level, body.amount, body.target_vol, body.view_confidence, body.profile_id ?? null]);
 }
 
 /**
@@ -139,9 +139,8 @@ export async function fetchPortfolio(body: PortfolioRequest, signal?: AbortSigna
   const cached = portfolioCache.get(key);
   if (cached) return cached;
   const fresh = await request<PortfolioResponse>("/api/portfolio", { method: "POST", body, signal });
-  const stamped = { ...fresh, timestamp_utc: fresh.timestamp_utc ?? new Date().toISOString() };
-  portfolioCache.set(key, stamped);
-  return stamped;
+  portfolioCache.set(key, fresh);
+  return fresh;
 }
 
 /** Forget cached portfolios, for example after the market data has been refreshed. */

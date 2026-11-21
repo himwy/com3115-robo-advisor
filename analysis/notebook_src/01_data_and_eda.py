@@ -7,7 +7,7 @@
 #
 # ## Key findings
 #
-# 1. **The data is clean.** No missing prices in [[n_days:,.0f]] days for 14 ETFs; the only calendar gaps longer than a long weekend are [[n_long_gaps:.0f]] genuine market closures; each asset's largest one-day move falls on a high-VIX day (median VIX [[median_vix_at_max_move:.0f]]), so no unadjusted split or bad tick is hiding in the series.
+# 1. **The data is clean.** No missing prices in [[n_days:,.0f]] days for 14 ETFs; the only calendar gaps longer than a long weekend are [[n_long_gaps:.0f]] genuine market closures; each asset's largest one-day move falls on a stress day (VIX between [[min_vix_at_max_move:.0f]] and [[max_vix_at_max_move:.0f]], median [[median_vix_at_max_move:.0f]]), so no unadjusted split or bad tick is hiding in the series.
 # 2. **Returns have fat tails.** SPY has [[spy_4sigma:.0f]] daily moves beyond 4 standard deviations; a normal distribution allows [[spy_4sigma_expected:.1f]] in the same period. The Jarque-Bera test rejects normality for all 14 ETFs (smallest statistic [[min_jb:,.0f]]), and the median excess kurtosis is [[median_excess_kurtosis:.1f]].
 # 3. **Returns are close to unpredictable; volatility is not.** SPY's lag-1 autocorrelation is [[spy_acf_ret:.2f]] for returns but [[spy_acf_sq:.2f]] for squared returns. For monthly data pooled over 14 ETFs, next month's log volatility is explained by this month's with R-squared [[vol_ar1_r2:.2f]]; next month's return is explained by this month's with R-squared [[ret_ar1_r2:.3f]].
 # 4. **VIX is a strong volatility signal.** Across [[n_vix_obs:,.0f]] days the VIX correlates [[vix_corr_fwd:.2f]] with SPY's realised volatility over the following month, and sits on average [[vix_premium:.1f]] volatility points above it.
@@ -29,9 +29,8 @@ from scipy import stats
 
 sys.path.insert(0, str(Path.cwd()))
 import style
-from robo.config import ASSET_BY_TICKER, TICKERS, TRADING_DAYS, UNIVERSE
-from robo.data import (daily_log_returns, daily_returns, load_macro, load_meta, load_prices,
-                       monthly_returns, risk_free_daily)
+from robo.config import ASSET_BY_TICKER, REFERENCE_WEIGHTS, TICKERS, TRADING_DAYS
+from robo.data import daily_log_returns, daily_returns, load_macro, load_prices, monthly_returns, risk_free_daily
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 style.apply()
@@ -39,7 +38,6 @@ style.apply()
 prices, macro = load_prices(), load_macro()
 returns = daily_returns(prices)
 log_returns = daily_log_returns(prices)
-rf_daily = risk_free_daily(macro).reindex(returns.index)
 years = (prices.index[-1] - prices.index[0]).days / 365.25
 EQUITY = ["SPY", "IWM", "EFA", "EEM", "EWH"]
 
@@ -96,6 +94,8 @@ assert prices.index.equals(macro.index) and not prices.isna().any().any() and no
 print("Prices and macro series share one calendar and have no missing values.")
 kf["n_long_gaps"] = len(long_gaps)
 kf["median_vix_at_max_move"] = float(quality["VIX that day"].median())
+kf["min_vix_at_max_move"] = float(quality["VIX that day"].min())
+kf["max_vix_at_max_move"] = float(quality["VIX that day"].max())
 kf["max_flat_run"] = int(quality["Longest flat run"].max())
 kf["shy_zero_share"] = float(quality.loc["SHY", "Zero-return days"])
 kf["other_zero_max"] = float(quality["Zero-return days"].drop("SHY").max())
@@ -106,7 +106,7 @@ kf["other_zero_max"] = float(quality["Zero-return days"].drop("SHY").max())
 # * **Coverage is complete.** Every ETF has a price on every one of the [[n_days:,.0f]] dates; the youngest fund (DBC) launched in February 2006, which sets the start of the sample.
 # * **Gaps are real closures.** The calendar gaps longer than a long weekend are the two days when US markets were shut (the national day of mourning on 2 January 2007 and Hurricane Sandy in late October 2012), not missing data.
 # * **Stale prices are not a problem.** The longest run of an unchanged price is [[max_flat_run:.0f]] days, and it belongs to SHY, a short-term Treasury fund whose price legitimately barely moves. Zero-return days are common only for SHY ([[shy_zero_share:.1%]] of days, as its price barely moves); no other fund exceeds [[other_zero_max:.1%]].
-# * **No unadjusted splits.** An unadjusted split would appear as a one-day move of -50% or worse. Every ETF's largest move is a stress day (mostly autumn 2008 and March 2020; for example 18 March 2009 for IEF, when the Federal Reserve announced Treasury purchases, and 13 March 2023 for SHY, after the US regional-bank failures), and the VIX on those days is high (median [[median_vix_at_max_move:.0f]]).
+# * **No unadjusted splits.** An unadjusted split would appear as a one-day move of -50% or worse. Every ETF's largest move is a stress day (mostly autumn 2008 and March 2020; for example 18 March 2009 for IEF, when the Federal Reserve announced Treasury purchases, and 13 March 2023 for SHY, after the US regional-bank failures), and the VIX on those days is elevated ([[min_vix_at_max_move:.0f]] to [[max_vix_at_max_move:.0f]], median [[median_vix_at_max_move:.0f]]).
 
 # %%
 # How much would raw (price-only) data understate?  The distribution yield is an assumption, not a measurement,
@@ -114,7 +114,8 @@ kf["other_zero_max"] = float(quality["Zero-return days"].drop("SHY").max())
 for label, assumed_yield in (("US equities (SPY)", 0.018), ("US aggregate bonds (AGG)", 0.030)):
     shortfall = (1 + assumed_yield) ** years
     print(f"{label}: an assumed {assumed_yield:.1%} yearly distribution is {shortfall:.2f}x of final wealth over {years:.1f} years")
-kf["raw_shortfall_agg"] = (1.03) ** years
+kf["years"] = years
+kf["raw_shortfall_agg"] = 1.03 ** years
 
 # %% [markdown]
 # At an assumed 3% yearly distribution, a bond fund held for [[years:.1f]] years grows [[raw_shortfall_agg:.2f]] times more with distributions reinvested than its raw price suggests. Using adjusted prices removes that error from every statistic that follows.
@@ -425,6 +426,12 @@ plt.show()
 # %%
 windows = {"Full sample": (None, None), "2008-09 GFC": CRISES["GFC"], "Feb-Apr 2020 COVID": CRISES["COVID"],
            "2022 rate shock": CRISES["Rate shock 2022"]}
+def mean_pair_correlation(corr: pd.DataFrame, group: list[str]) -> float:
+    """Average correlation over all distinct pairs inside ``group``."""
+    values = corr.loc[group, group].to_numpy()
+    return float(values[np.triu_indices(len(group), 1)].mean())
+
+
 correlations = {name: (returns if start is None else returns.loc[start:end]).corr() for name, (start, end) in windows.items()}
 
 fig, axes = plt.subplots(2, 2, figsize=(12.5, 11.2))
@@ -439,19 +446,16 @@ for ax, (name, corr) in zip(axes.ravel(), correlations.items()):
     for i in range(len(TICKERS)):
         for j in range(len(TICKERS)):
             ax.text(j, i, f"{corr.iloc[i, j]:.2f}", ha="center", va="center", fontsize=6.3, color=style.CHARCOAL)
-    ax.set_title(f"{name}: average pair {corr.to_numpy()[np.triu_indices(len(TICKERS), 1)].mean():.2f}")
+    ax.set_title(f"{name}: average over the 10 equity pairs {mean_pair_correlation(corr, EQUITY):.2f}, "
+                 f"over all 91 pairs {mean_pair_correlation(corr, list(TICKERS)):.2f}")
 fig.colorbar(image, ax=axes, shrink=0.55, pad=0.02, label="Correlation of daily returns")
-style.headline(fig, "Correlations rise in crises: equities move as one, and in 2022 bonds joined them")
+equity_average = {name: mean_pair_correlation(corr, EQUITY) for name, corr in correlations.items()}
+style.headline(fig, f"In a crisis the equity ETFs move as one (average pair {equity_average['Full sample']:.2f} to "
+                    f"{max(equity_average.values()):.2f}); in 2022 Treasuries stopped hedging them")
 style.save(fig, "eda_correlation_crisis")
 plt.show()
 
 # %%
-def mean_pair_correlation(corr: pd.DataFrame, group: list[str]) -> float:
-    """Average correlation over all distinct pairs inside ``group``."""
-    values = corr.loc[group, group].to_numpy()
-    return float(values[np.triu_indices(len(group), 1)].mean())
-
-
 summary_rows = {}
 for name, corr in correlations.items():
     summary_rows[name] = {
@@ -461,7 +465,7 @@ for name, corr in correlations.items():
         "SPY vs LQD (credit)": corr.loc["SPY", "LQD"],
         "SPY vs GLD (gold)": corr.loc["SPY", "GLD"],
         "SPY vs VNQ (real estate)": corr.loc["SPY", "VNQ"],
-        "All 91 pairs, average": float(corr.to_numpy()[np.triu_indices(len(TICKERS), 1)].mean()),
+        "All 91 pairs, average": mean_pair_correlation(corr, list(TICKERS)),
     }
 crisis_summary = pd.DataFrame(summary_rows).T
 display(style.table_style(crisis_summary, "{:+.2f}"))
@@ -599,6 +603,7 @@ kf["ewh_beta"] = beta_ewh
 kf["ewh_spy_corr"], kf["ewh_eem_corr"] = ewh_corr.loc["Full sample", "SPY"], ewh_corr.loc["Full sample", "EEM"]
 kf["ewh_spy_corr_covid"] = ewh_corr.loc["Feb-Apr 2020 COVID", "SPY"]
 kf["ewh_agg_corr"] = ewh_corr.loc["Full sample", "AGG"]
+kf["ewh_reference_weight"] = REFERENCE_WEIGHTS["EWH"]
 kf["ewh_final_multiple"], kf["spy_final_multiple"] = float(growth["EWH"].iloc[-1]), float(growth["SPY"].iloc[-1])
 
 fig, (ax_corr, ax_growth) = plt.subplots(1, 2, figsize=(11, 4.4))
@@ -622,7 +627,7 @@ plt.show()
 # %% [markdown]
 # ### What this means for Harbour
 #
-# EWH correlates [[ewh_spy_corr:.2f]] with SPY and [[ewh_eem_corr:.2f]] with emerging-market equities (and [[ewh_agg_corr:+.2f]] with the aggregate bond fund) over the full sample, and its beta to SPY is [[ewh_beta:.2f]]. In the COVID window its correlation with SPY was [[ewh_spy_corr_covid:.2f]]. It is a risk asset that moves with global equities and adds little crisis protection. A dollar invested in EWH in 2006 became [[ewh_final_multiple:.1f]] dollars against [[spy_final_multiple:.1f]] for SPY, with a higher volatility ([[ewh_vol:.1%]]) and a maximum drawdown of [[ewh_mdd:.1%]]. The optimiser sees this in the data and does not favour EWH on diversification grounds; the 2% weight it receives in the reference ("market") portfolio is a modest home-market tilt. Because the HK dollar is pegged to the US dollar, the currency adds almost no extra risk for a Hong Kong investor, which keeps a USD-only universe a fair simplification.
+# EWH correlates [[ewh_spy_corr:.2f]] with SPY and [[ewh_eem_corr:.2f]] with emerging-market equities (and [[ewh_agg_corr:+.2f]] with the aggregate bond fund) over the full sample, and its beta to SPY is [[ewh_beta:.2f]]. In the COVID window its correlation with SPY was [[ewh_spy_corr_covid:.2f]]. It is a risk asset that moves with global equities and adds little crisis protection. A dollar invested in EWH in 2006 became [[ewh_final_multiple:.1f]] dollars against [[spy_final_multiple:.1f]] for SPY, with a higher volatility ([[ewh_vol:.1%]]) and a maximum drawdown of [[ewh_mdd:.1%]]. The optimiser sees this in the data and does not favour EWH on diversification grounds; the [[ewh_reference_weight:.0%]] weight it receives in the reference ("market") portfolio is a modest home-market tilt. Because the HK dollar is pegged to the US dollar, the currency adds almost no extra risk for a Hong Kong investor, which keeps a USD-only universe a fair simplification.
 
 # %% [markdown]
 # ## 10. From evidence to design
