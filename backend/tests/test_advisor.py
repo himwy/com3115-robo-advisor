@@ -2,14 +2,18 @@
 
 The portfolio tests run on the committed market-data snapshot. The first one pays
 for fitting the machine-learning models (about ten seconds); the fitted state is
-then cached, which is itself one of the things tested.
+then cached, which is itself one of the things tested. A few tests replace the
+volatility forecast with a calm or a stormy one, so that both branches of the
+risk overlay are checked whatever the market looks like on the snapshot date.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -19,22 +23,29 @@ import pytest
 from robo import advisor
 from robo.config import (
     BL_TAU,
+    COV_LOOKBACK_DAYS,
     MAX_WEIGHT,
     MODEL_VERSION,
+    OVERLAY_ASSET,
     PROJECTION_YEARS,
+    REBALANCE_BAND,
     RISK_AVERSION,
     TICKERS,
     TRADING_DAYS,
     VIEW_CONFIDENCE,
 )
-from robo.risk_profile import PROFILES
+from robo.construction import Construction, harbour_construction
+from robo.optimizer import ledoit_wolf_cov, portfolio_stats
+from robo.risk_profile import PROFILES, QUESTIONS, score_answers
 
 LEVELS = [profile["level"] for profile in PROFILES]
 TARGET_BY_LEVEL = {profile["level"]: profile["target_vol"] for profile in PROFILES}
-AUDIT_KEYS = {
-    "advice_id", "timestamp_utc", "level", "target_vol", "amount", "view_confidence",
-    "weights", "model_version", "data_asof",
+ADVICE_KEYS = {
+    "event", "advice_id", "profile_id", "timestamp_utc", "level", "target_vol", "amount", "view_confidence",
+    "method_default", "weights", "overlay_scale", "model_version", "data_asof",
 }
+PROFILE_KEYS = {"event", "profile_id", "timestamp_utc", "answers", "result"}
+OVERLAY_KEYS = {"core_forecast_vol", "scale", "applied", "into", "explanation"}
 
 
 @pytest.fixture(autouse=True)
@@ -59,10 +70,27 @@ def balanced() -> dict:
     return advisor.build_portfolio(level=3, amount=250_000)
 
 
-def _reachable_volatility(portfolio: dict, target: float) -> float:
-    """The target, limited to what the frontier can reach (its safest and riskiest points)."""
-    volatilities = [point["volatility"] for point in portfolio["frontier"]]
-    return min(max(target, volatilities[0]), volatilities[-1])
+@pytest.fixture(scope="module")
+def state() -> advisor._ModelState:
+    """The fitted market state behind every portfolio."""
+    return advisor._state()
+
+
+def _series(portfolio: dict, field: str) -> pd.Series:
+    """One holding field as a Series in universe order."""
+    return pd.Series({h["ticker"]: h[field] for h in portfolio["holdings"]})[list(TICKERS)]
+
+
+def _with_forecast_covariance(monkeypatch: pytest.MonkeyPatch, state: advisor._ModelState, factor: float) -> None:
+    """Make the advisor believe the machine-learning covariance is ``factor`` times the Ledoit-Wolf one.
+
+    Below 1 the forecast says markets will be calm; above 1 it says they will be stormy. The
+    stormy factor is kept modest so that even the calm short-term Treasury ETF stays inside
+    the smallest budget (4% a year), which is the case the overlay is designed for.
+    """
+    ml_cov = state.lw_cov * factor
+    forecast = {**state.forecast, "vol": pd.Series(np.sqrt(np.diag(ml_cov)), index=ml_cov.index)}
+    monkeypatch.setattr(advisor, "_state", lambda: dataclasses.replace(state, forecast=forecast, ml_cov=ml_cov))
 
 
 # --------------------------------------------------------------------------
@@ -72,9 +100,17 @@ def _reachable_volatility(portfolio: dict, target: float) -> float:
 def test_weights_are_valid_and_the_holdings_list_every_asset(balanced):
     weights = [h["weight"] for h in balanced["holdings"]]
     assert sum(weights) == pytest.approx(1.0, abs=1e-9)
-    assert all(0.0 <= w <= MAX_WEIGHT + 1e-9 for w in weights)
+    assert all(w >= 0.0 for w in weights)
     assert sorted(h["ticker"] for h in balanced["holdings"]) == sorted(TICKERS)
     assert weights == sorted(weights, reverse=True)
+
+
+def test_the_core_respects_the_concentration_cap_and_only_the_overlay_asset_may_exceed_it(balanced):
+    assert sum(h["core_weight"] for h in balanced["holdings"]) == pytest.approx(1.0, abs=1e-9)
+    assert all(0.0 <= h["core_weight"] <= MAX_WEIGHT + 1e-9 for h in balanced["holdings"])
+    for holding in balanced["holdings"]:
+        if holding["ticker"] != OVERLAY_ASSET:
+            assert holding["weight"] <= MAX_WEIGHT + 1e-9
 
 
 def test_holding_amounts_follow_the_weights(balanced):
@@ -96,33 +132,53 @@ def test_risk_contributions_add_up_to_one(balanced):
     assert sum(h["risk_contribution"] for h in balanced["holdings"]) == pytest.approx(1.0, abs=1e-4)
 
 
+def test_risk_contributions_are_measured_on_the_final_weights_with_the_forecast_covariance(balanced, state):
+    weights = _series(balanced, "weight")
+    cov = state.ml_cov.to_numpy()
+    expected = weights.to_numpy() * (cov @ weights.to_numpy()) / (weights.to_numpy() @ cov @ weights.to_numpy())
+    assert np.allclose(_series(balanced, "risk_contribution").to_numpy(), expected, atol=1e-5)
+
+
 @pytest.mark.parametrize("level", LEVELS)
-def test_volatility_matches_the_profile_target(level):
+def test_forecast_volatility_never_exceeds_the_budget(level):
     portfolio = advisor.build_portfolio(level=level)
+    overlay = portfolio["overlay"]
     assert portfolio["level"] == level
     assert portfolio["target_vol"] == TARGET_BY_LEVEL[level]
-    assert portfolio["volatility"] == pytest.approx(_reachable_volatility(portfolio, portfolio["target_vol"]), abs=1e-4)
+    assert portfolio["volatility"] <= portfolio["target_vol"] + 1e-4
+    if overlay["applied"]:
+        assert portfolio["volatility"] == pytest.approx(portfolio["target_vol"], abs=1e-4)
+    else:
+        assert portfolio["volatility"] == pytest.approx(overlay["core_forecast_vol"], abs=1e-5)
 
 
-def test_higher_levels_take_more_risk_for_more_return():
+def test_higher_levels_have_a_core_with_more_return_and_more_strategic_risk():
     portfolios = [advisor.build_portfolio(level=level) for level in LEVELS]
-    volatilities = [p["volatility"] for p in portfolios]
-    returns = [p["expected_return"] for p in portfolios]
-    assert volatilities == sorted(volatilities)
-    assert returns == sorted(returns)
+    core_returns = [
+        sum(h["core_weight"] * h["posterior_return"] for h in portfolio["holdings"]) for portfolio in portfolios
+    ]
+    assert core_returns == sorted(core_returns)
+    assert [p["target_vol"] for p in portfolios] == sorted(p["target_vol"] for p in portfolios)
 
 
 def test_summary_statistics_are_consistent(balanced):
+    weighted_return = sum(h["weight"] * h["posterior_return"] for h in balanced["holdings"])
+    assert balanced["expected_return"] == pytest.approx(weighted_return, abs=1e-5)
     expected_sharpe = (balanced["expected_return"] - balanced["risk_free"]) / balanced["volatility"]
     assert balanced["sharpe"] == pytest.approx(expected_sharpe, abs=1e-4)
     assert 0.0 < balanced["risk_free"] < 0.15
 
 
-def test_the_portfolio_lies_on_the_efficient_frontier(balanced):
+def test_volatility_is_the_forecast_volatility_of_the_final_weights(balanced, state):
+    stats = portfolio_stats(_series(balanced, "weight"), _series(balanced, "posterior_return"), state.ml_cov)
+    assert balanced["volatility"] == pytest.approx(stats["volatility"], abs=1e-5)
+
+
+def test_the_strategic_core_lies_on_the_efficient_frontier(balanced, state):
+    stats = portfolio_stats(_series(balanced, "core_weight"), _series(balanced, "posterior_return"), state.lw_cov)
     volatilities = [p["volatility"] for p in balanced["frontier"]]
     returns = [p["return"] for p in balanced["frontier"]]
-    on_curve = np.interp(balanced["volatility"], volatilities, returns)
-    assert balanced["expected_return"] == pytest.approx(on_curve, abs=2e-3)
+    assert stats["return"] == pytest.approx(np.interp(stats["volatility"], volatilities, returns), abs=2e-3)
 
 
 def test_frontier_runs_from_safest_to_riskiest_with_rising_return(balanced):
@@ -135,26 +191,153 @@ def test_frontier_runs_from_safest_to_riskiest_with_rising_return(balanced):
     assert volatilities[0] < volatilities[-1]
 
 
-def test_profile_points_cover_the_five_profiles(balanced):
+def test_profile_points_show_the_strategic_core_of_each_profile(balanced):
     points = balanced["profile_points"]
     assert [p["level"] for p in points] == LEVELS
     assert [p["name"] for p in points] == [profile["name"] for profile in PROFILES]
     assert [p["volatility"] for p in points] == sorted(p["volatility"] for p in points)
     assert [p["return"] for p in points] == sorted(p["return"] for p in points)
+    assert points[2]["volatility"] == pytest.approx(TARGET_BY_LEVEL[3], abs=1e-4)
 
 
-def test_asset_points_use_the_forecast_volatility_and_posterior_return(balanced):
+def test_asset_points_use_the_ledoit_wolf_volatility_and_posterior_return(balanced, state):
     points = {p["ticker"]: p for p in balanced["asset_points"]}
     assert list(points) == list(TICKERS)
+    lw_vol = pd.Series(np.sqrt(np.diag(state.lw_cov)), index=state.lw_cov.index)
     for holding in balanced["holdings"]:
-        assert points[holding["ticker"]]["volatility"] == pytest.approx(holding["ml_vol"], abs=1e-5)
+        assert points[holding["ticker"]]["volatility"] == pytest.approx(lw_vol[holding["ticker"]], abs=1e-6)
         assert points[holding["ticker"]]["return"] == pytest.approx(holding["posterior_return"], abs=1e-6)
 
 
-def test_the_forecast_volatility_is_reported_next_to_the_trailing_one(balanced):
+def test_the_forecast_volatility_is_reported_next_to_the_trailing_one(balanced, state):
     for holding in balanced["holdings"]:
+        assert holding["ml_vol"] == pytest.approx(state.forecast["vol"][holding["ticker"]], abs=1e-6)
         assert holding["ml_vol"] > 0.0
         assert holding["hist_vol"] > 0.0
+
+
+# --------------------------------------------------------------------------
+# One construction for the app and the backtest
+# --------------------------------------------------------------------------
+
+def test_weights_equal_the_shared_construction_run_on_the_cached_state(balanced, state):
+    built = harbour_construction(state.lw_cov, state.ml_cov, state.forecast["views"], VIEW_CONFIDENCE, 0.10)
+    assert np.allclose(_series(balanced, "weight"), built.weights[list(TICKERS)], atol=2e-6)
+    assert np.allclose(_series(balanced, "core_weight"), built.core[list(TICKERS)], atol=2e-6)
+    assert balanced["overlay"]["scale"] == pytest.approx(built.scale, abs=1e-6)
+    assert balanced["overlay"]["core_forecast_vol"] == pytest.approx(built.core_forecast_vol, abs=1e-6)
+    expected_posterior = state.risk_free + built.posterior[list(TICKERS)]
+    assert np.allclose(_series(balanced, "posterior_return"), expected_posterior, atol=1e-6)
+
+
+def test_build_portfolio_calls_harbour_construction_once_with_the_two_covariances(monkeypatch):
+    current = advisor._state()
+    calls = []
+    real = advisor.harbour_construction
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(advisor, "harbour_construction", spy)
+    advisor.build_portfolio(level=2, view_confidence=0.4)
+    assert len(calls) == 1
+    lw_cov, ml_cov, views, confidence, target = calls[0]
+    assert lw_cov is current.lw_cov and ml_cov is current.ml_cov and views is current.forecast["views"]
+    assert (confidence, target) == (0.4, 0.07)
+
+
+def test_covariances_follow_the_recipe_the_backtest_uses(state, prices, macro):
+    daily = prices.pct_change().dropna(how="all").tail(COV_LOOKBACK_DAYS)
+    assert np.allclose(state.lw_cov, ledoit_wolf_cov(daily, TRADING_DAYS))
+    assert list(state.lw_cov.index) == list(TICKERS) == list(state.ml_cov.index)
+
+    lw_spread = np.sqrt(np.diag(state.lw_cov))
+    ml_spread = np.sqrt(np.diag(state.ml_cov))
+    assert np.allclose(ml_spread, state.forecast["vol"].to_numpy(), rtol=1e-9)
+    ml_correlation = state.ml_cov / np.outer(ml_spread, ml_spread)
+    assert np.allclose(ml_correlation, state.lw_cov / np.outer(lw_spread, lw_spread), atol=1e-8)
+
+    assert state.forecast["asof"] == prices.index[-1]
+    assert state.risk_free == pytest.approx(macro["IRX"].iloc[-1] / 100.0)
+
+
+# --------------------------------------------------------------------------
+# Risk overlay
+# --------------------------------------------------------------------------
+
+def test_the_overlay_block_describes_what_the_weights_show(balanced):
+    overlay = balanced["overlay"]
+    assert set(overlay) == OVERLAY_KEYS
+    assert overlay["into"] == OVERLAY_ASSET
+    assert 0.0 < overlay["scale"] <= 1.0
+    assert overlay["applied"] is (overlay["scale"] < 1.0)
+    for holding in balanced["holdings"]:
+        shifted = (1.0 - overlay["scale"]) if holding["ticker"] == OVERLAY_ASSET else 0.0
+        assert holding["weight"] == pytest.approx(overlay["scale"] * holding["core_weight"] + shifted, abs=5e-6)
+
+
+def test_the_overlay_block_reports_the_forecast_volatility_of_the_core(balanced, state):
+    core = _series(balanced, "core_weight").to_numpy()
+    forecast_vol = math.sqrt(core @ state.ml_cov.to_numpy() @ core)
+    assert balanced["overlay"]["core_forecast_vol"] == pytest.approx(forecast_vol, abs=1e-4)
+
+
+def _construction(scale: float, core_forecast_vol: float) -> Construction:
+    """A construction result with only the overlay fields filled in, enough for ``_overlay_block``."""
+    empty = pd.Series(dtype=float)
+    return Construction(empty, empty, empty, empty, core_forecast_vol, scale)
+
+
+def test_the_overlay_explains_a_derisking_in_one_sentence():
+    block = advisor._overlay_block(_construction(0.83, 0.12), 0.10)
+    assert block["applied"] is True
+    assert block["scale"] == 0.83
+    assert block["explanation"] == (
+        "The model forecasts 12.0% volatility for the core mix, above your 10.0% budget, "
+        "so 17.0% of the portfolio is moved into short-term Treasuries (SHY)."
+    )
+
+
+def test_the_overlay_says_so_when_it_is_idle():
+    block = advisor._overlay_block(_construction(1.0, 0.08), 0.10)
+    assert block["applied"] is False
+    assert block["explanation"] == (
+        "The model forecasts 8.0% volatility for the core mix, within your 10.0% budget, so no risk overlay is needed."
+    )
+
+
+def test_a_scale_that_rounds_to_one_is_not_reported_as_applied():
+    block = advisor._overlay_block(_construction(0.9999996, 0.1), 0.1)
+    assert (block["scale"], block["applied"]) == (1.0, False)
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_a_calm_forecast_leaves_the_core_untouched(monkeypatch, state, level):
+    _with_forecast_covariance(monkeypatch, state, 0.25)
+    portfolio = advisor.build_portfolio(level=level)
+    assert portfolio["overlay"]["applied"] is False
+    assert portfolio["overlay"]["scale"] == 1.0
+    for holding in portfolio["holdings"]:
+        assert holding["weight"] == holding["core_weight"]
+    assert portfolio["volatility"] == pytest.approx(portfolio["overlay"]["core_forecast_vol"], abs=1e-5)
+    assert portfolio["volatility"] < portfolio["target_vol"]   # the portfolio never levers up to reach the budget
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_a_stormy_forecast_moves_money_into_short_term_treasuries_up_to_the_budget(monkeypatch, state, level):
+    _with_forecast_covariance(monkeypatch, state, 1.5)
+    portfolio = advisor.build_portfolio(level=level)
+    overlay = portfolio["overlay"]
+    assert overlay["applied"] is True
+    assert overlay["core_forecast_vol"] > portfolio["target_vol"]
+    assert portfolio["volatility"] == pytest.approx(portfolio["target_vol"], abs=1e-4)
+    by_ticker = {h["ticker"]: h for h in portfolio["holdings"]}
+    assert by_ticker[OVERLAY_ASSET]["weight"] > by_ticker[OVERLAY_ASSET]["core_weight"]
+    for ticker, holding in by_ticker.items():
+        if ticker != OVERLAY_ASSET:
+            assert holding["weight"] <= holding["core_weight"] + 1e-9
+    assert "above your" in overlay["explanation"]
 
 
 # --------------------------------------------------------------------------
@@ -175,15 +358,22 @@ def test_more_confidence_moves_returns_toward_the_ml_views():
     assert distance_to_views(0.9) < distance_to_views(0.25) < distance_to_views(0.0)
 
 
+def test_the_prior_does_not_depend_on_the_machine_learning_views():
+    low = advisor.build_portfolio(level=3, view_confidence=0.0)
+    high = advisor.build_portfolio(level=3, view_confidence=0.9)
+    assert np.allclose(_series(low, "prior_return"), _series(high, "prior_return"), atol=1e-9)
+
+
 def test_method_notes_describe_the_settings_used():
     method = advisor.build_portfolio(level=3, view_confidence=0.4)["method"]
     assert method == {
-        "covariance": "ML volatility x Ledoit-Wolf correlation (3y)",
+        "covariance": "Strategic core: Ledoit-Wolf (3y). Risk overlay: ML volatility x Ledoit-Wolf correlation",
         "expected_returns": "Black-Litterman: equilibrium prior + ML views",
         "view_confidence": 0.4,
         "tau": BL_TAU,
         "risk_aversion": RISK_AVERSION,
         "max_weight": MAX_WEIGHT,
+        "rebalance_band": REBALANCE_BAND,
         "model_version": MODEL_VERSION,
     }
 
@@ -197,14 +387,15 @@ def test_an_explicit_target_overrides_the_level_target():
     assert portfolio["level"] == 5
     assert portfolio["profile_name"] == "Aggressive"
     assert portfolio["target_vol"] == 0.05
-    assert portfolio["volatility"] == pytest.approx(_reachable_volatility(portfolio, 0.05), abs=1e-4)
+    assert portfolio["volatility"] <= 0.05 + 1e-4
 
 
 def test_a_target_without_a_level_is_a_custom_portfolio_labelled_with_the_nearest_profile():
     portfolio = advisor.build_portfolio(target_vol=0.08)
     assert portfolio["level"] == 2   # 0.07 is closer to 0.08 than 0.10 is
     assert portfolio["profile_name"] == advisor.CUSTOM_PROFILE_NAME
-    assert portfolio["volatility"] == pytest.approx(0.08, abs=1e-4)
+    assert portfolio["target_vol"] == 0.08
+    assert portfolio["volatility"] <= 0.08 + 1e-4
 
 
 def test_every_request_gets_its_own_advice_id_and_an_otherwise_identical_result():
@@ -216,6 +407,10 @@ def test_every_request_gets_its_own_advice_id_and_an_otherwise_identical_result(
     assert first == second
 
 
+def test_advice_id_is_a_uuid4(balanced):
+    assert str(uuid.UUID(balanced["advice_id"], version=4)) == balanced["advice_id"]
+
+
 def test_asof_is_the_latest_data_date(balanced, prices):
     assert balanced["asof"] == prices.index[-1].strftime("%Y-%m-%d")
     assert advisor.data_last_date() == balanced["asof"]
@@ -225,6 +420,31 @@ def test_timestamp_is_utc_iso(balanced):
     stamp = pd.Timestamp(balanced["timestamp_utc"])
     assert balanced["timestamp_utc"].endswith("Z")
     assert abs((pd.Timestamp.now(tz="UTC") - stamp).total_seconds()) < 3600
+
+
+# --------------------------------------------------------------------------
+# Rounding
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw", [
+    [1 / 14] * 14,
+    [0.35, 0.35, 0.2, 0.1] + [0.0] * 10,
+    [0.35, 0.35, 0.3 - 1e-13] + [1e-13] + [0.0] * 10,
+    [0.3333333333, 0.3333333333, 0.3333333334] + [0.0] * 11,
+])
+def test_rounded_weights_add_up_to_exactly_one_and_stay_close(raw):
+    weights = pd.Series(raw, index=list(TICKERS))
+    rounded = advisor._round_weights(weights)
+    assert rounded.sum() == pytest.approx(1.0, abs=1e-12)
+    assert (rounded - weights).abs().max() <= 1e-6 + 1e-12
+    assert (rounded >= 0.0).all()
+
+
+def test_solver_dust_is_removed_before_rounding():
+    weights = pd.Series([0.6, 0.4 + 1e-12, -1e-12] + [0.0] * 11, index=list(TICKERS))
+    rounded = advisor._round_weights(weights)
+    assert (rounded >= 0.0).all()
+    assert rounded.sum() == pytest.approx(1.0, abs=1e-12)
 
 
 # --------------------------------------------------------------------------
@@ -288,7 +508,7 @@ def test_the_limits_themselves_are_allowed(kwargs):
     assert sum(h["weight"] for h in portfolio["holdings"]) == pytest.approx(1.0, abs=1e-9)
 
 
-def test_defaults_match_the_specification(balanced):
+def test_defaults_match_the_specification():
     portfolio = advisor.build_portfolio(level=3)
     assert portfolio["amount"] == 100_000
     assert portfolio["method"]["view_confidence"] == VIEW_CONFIDENCE
@@ -478,19 +698,72 @@ def _tagged(portfolio: dict, name: str) -> dict:
     return {**portfolio, "advice_id": name}
 
 
+def _answers(value: int = 2) -> dict[str, int]:
+    return {question["id"]: value for question in QUESTIONS}
+
+
 def test_record_advice_appends_one_json_line(balanced, audit_log):
     record = advisor.record_advice(balanced)
     lines = audit_log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     assert json.loads(lines[0]) == record
-    assert set(record) == AUDIT_KEYS
+    assert set(record) == ADVICE_KEYS
+    assert record["event"] == "advice"
     assert record["advice_id"] == balanced["advice_id"]
+    assert record["profile_id"] is None
     assert record["timestamp_utc"] == balanced["timestamp_utc"]
     assert record["model_version"] == MODEL_VERSION
     assert record["data_asof"] == balanced["asof"]
+    assert record["overlay_scale"] == balanced["overlay"]["scale"]
+    assert record["view_confidence"] == VIEW_CONFIDENCE
     assert (record["level"], record["target_vol"], record["amount"]) == (3, 0.1, 250_000)
     assert sum(record["weights"].values()) == pytest.approx(1.0, abs=1e-9)
     assert set(record["weights"]) == set(TICKERS)
+
+
+def test_an_advice_record_keeps_the_final_weights_not_the_core(balanced):
+    record = advisor.record_advice(balanced)
+    assert record["weights"] == {h["ticker"]: h["weight"] for h in balanced["holdings"]}
+
+
+def test_advice_can_be_linked_to_the_assessment_it_followed(balanced):
+    profile_id = str(uuid.uuid4())
+    assert advisor.record_advice(balanced, profile_id)["profile_id"] == profile_id
+    assert advisor.read_audit(1)[0]["profile_id"] == profile_id
+
+
+def test_the_default_method_is_flagged_and_every_change_to_it_is_not():
+    def default_flag(**request) -> bool:
+        return advisor.record_advice(advisor.build_portfolio(**request))["method_default"]
+
+    assert default_flag(level=3) is True
+    assert default_flag(level=3, target_vol=0.10) is True            # the profile's own target, stated explicitly
+    assert default_flag(level=3, view_confidence=VIEW_CONFIDENCE) is True
+    assert default_flag(level=3, view_confidence=0.5) is False
+    assert default_flag(level=3, view_confidence=0.0) is False
+    assert default_flag(level=3, target_vol=0.08) is False
+    assert default_flag(target_vol=0.10) is False                    # no assessed profile, so a manual target
+
+
+def test_record_profile_logs_the_answers_and_the_outcome(audit_log):
+    answers = _answers(3)
+    result = score_answers(answers)
+    record = advisor.record_profile(answers, result)
+    assert set(record) == PROFILE_KEYS
+    assert record["event"] == "profile"
+    assert str(uuid.UUID(record["profile_id"], version=4)) == record["profile_id"]
+    assert pd.Timestamp(record["timestamp_utc"]).tzinfo is not None
+    assert record["answers"] == answers
+    assert record["result"] == {
+        key: result[key] for key in ("level", "capacity", "willingness", "binding", "caps_applied", "warnings")
+    }
+    assert json.loads(audit_log.read_text(encoding="utf-8")) == record
+
+
+def test_each_assessment_gets_its_own_profile_id():
+    answers = _answers()
+    ids = {advisor.record_profile(answers, score_answers(answers))["profile_id"] for _ in range(3)}
+    assert len(ids) == 3
 
 
 def test_records_are_written_with_plain_newlines(balanced, audit_log):
@@ -511,6 +784,15 @@ def test_read_audit_returns_the_newest_records_first(balanced):
     assert [r["advice_id"] for r in advisor.read_audit(20)] == ["third", "second", "first"]
     assert [r["advice_id"] for r in advisor.read_audit(2)] == ["third", "second"]
     assert [r["advice_id"] for r in advisor.read_audit(1)] == ["third"]
+
+
+def test_profile_and_advice_events_are_read_back_together_newest_first(balanced):
+    answers = _answers()
+    profile = advisor.record_profile(answers, score_answers(answers))
+    advisor.record_advice(_tagged(balanced, "advice-1"), profile["profile_id"])
+    records = advisor.read_audit(20)
+    assert [r["event"] for r in records] == ["advice", "profile"]
+    assert records[0]["profile_id"] == records[1]["profile_id"]
 
 
 def test_a_missing_log_reads_as_empty(audit_log):
@@ -558,4 +840,6 @@ def test_an_unwritable_log_raises_and_reads_as_empty(balanced, tmp_path, monkeyp
     monkeypatch.setattr(advisor, "AUDIT_LOG_PATH", tmp_path)   # a folder, not a file
     with pytest.raises(OSError):
         advisor.record_advice(balanced)
+    with pytest.raises(OSError):
+        advisor.record_profile(_answers(), score_answers(_answers()))
     assert advisor.read_audit(20) == []

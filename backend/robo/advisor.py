@@ -4,24 +4,32 @@ This module joins the other parts of the system into the three things the API
 needs:
 
 * ``build_portfolio`` turns a risk level (or a volatility target) into a set of
-  ETF weights. The steps follow the usual robo-advisor pipeline:
+  ETF weights. The weights come from ``construction.harbour_construction``, the
+  same function the backtest calls, so the backtest tests exactly what the app
+  recommends. The steps, in plain English:
 
-  1. Forecast each ETF's volatility with the machine-learning model.
-  2. Build the covariance matrix (how the ETFs move together) from those
-     volatility forecasts and a shrunk correlation matrix of recent returns.
-  3. Work out the market-implied "equilibrium" returns (Black-Litterman prior)
-     from a global reference portfolio, then nudge them toward the machine
-     learning return forecasts by a small, stated confidence.
-  4. Pick the weights with the highest expected return that stay within the
-     client's volatility budget (Modern Portfolio Theory).
+  1. Forecast each ETF's volatility and return with the machine-learning models.
+  2. Estimate how the ETFs move together with a Ledoit-Wolf covariance of the
+     last three years of daily returns. It is shrunk toward a calm target, so
+     the optimiser has less noise to exploit.
+  3. Strategic core: work out the market-implied "equilibrium" returns from a
+     global reference portfolio, nudge them toward the machine-learning return
+     views by a small, stated confidence (Black-Litterman), and pick the weights
+     with the highest expected return inside the client's volatility budget
+     (Modern Portfolio Theory).
+  4. Risk overlay: if the machine-learning volatility forecast says the core
+     will be riskier than the budget, move part of the portfolio into
+     short-term Treasuries. The budget is a ceiling; the portfolio never borrows
+     to reach it.
   5. Explain the result: where the risk comes from, how the portfolio compares
      with the efficient frontier and the other profiles, and a Monte Carlo
      fan chart of possible outcomes.
 
 * ``market_overview`` summarises the latest market data for the dashboard.
 
-* ``record_advice`` and ``read_audit`` keep an append-only record of every
-  recommendation (suitability record keeping, see docs/REGULATORY.md).
+* ``record_profile``, ``record_advice`` and ``read_audit`` keep an append-only
+  record of every suitability assessment and recommendation (record keeping, see
+  docs/REGULATORY.md).
 
 Fitting the models takes several seconds, so the fitted state is cached in
 memory against the date of the latest data and reused until the data changes.
@@ -52,21 +60,21 @@ from .config import (
     MAX_WEIGHT,
     MODEL_VERSION,
     MONTHS,
+    OVERLAY_ASSET,
     PROJECTION_PATHS,
     PROJECTION_YEARS,
-    REFERENCE_WEIGHTS,
+    REBALANCE_BAND,
     RISK_AVERSION,
     SEED,
     TICKERS,
     TRADING_DAYS,
     VIEW_CONFIDENCE,
 )
+from .construction import Construction, harbour_construction
 from .data import daily_returns, load_macro, load_meta, load_prices, risk_free_annual_latest
 from .optimizer import (
-    black_litterman,
     cov_from_vol_and_corr,
     efficient_frontier,
-    implied_equilibrium_returns,
     ledoit_wolf_cov,
     max_return_for_vol,
     portfolio_stats,
@@ -86,6 +94,7 @@ PROJECTION_PERCENTILES = (5, 25, 50, 75, 95)
 HISTORY_YEARS = 5
 DIGITS = 6                          # decimal places kept in JSON output
 AUDIT_LOG_PATH = CACHE_DIR / "advice_log.jsonl"
+PROFILE_RESULT_FIELDS = ("level", "capacity", "willingness", "binding", "caps_applied", "warnings")
 
 _WEIGHT_UNITS = 10**DIGITS
 
@@ -144,14 +153,13 @@ class _ModelState:
     """Everything about the market that does not depend on the client's request.
 
     Fitting the machine-learning models is the slow part, so it is done once
-    per snapshot. ``cov`` and ``prior`` are annualised and ``prior`` is in
-    excess of the risk-free rate, as the optimiser expects.
+    per snapshot. Both covariance matrices are annualised.
     """
 
     snapshot: _Snapshot
     forecast: dict            # output of forecast.forecast: vol, vol_hist, views, selected, asof
-    cov: pd.DataFrame         # ML volatility x Ledoit-Wolf correlation
-    prior: pd.Series          # equilibrium excess returns implied by the reference portfolio
+    lw_cov: pd.DataFrame      # Ledoit-Wolf covariance of the last COV_LOOKBACK_DAYS daily returns
+    ml_cov: pd.DataFrame      # machine-learning volatilities x the Ledoit-Wolf correlations
     risk_free: float          # latest annual 13-week T-bill yield
 
 
@@ -195,26 +203,32 @@ def _snapshot() -> _Snapshot:
         return _CACHE.snapshot
 
 
-def _lw_correlation(prices: pd.DataFrame) -> pd.DataFrame:
-    """Correlation matrix from a Ledoit-Wolf covariance of the last three years of daily returns.
+def _correlation(cov: pd.DataFrame) -> pd.DataFrame:
+    """The correlation matrix implied by a covariance matrix."""
+    spread = np.sqrt(np.diag(cov.to_numpy(dtype=float)))
+    return pd.DataFrame(cov.to_numpy(dtype=float) / np.outer(spread, spread), index=cov.index, columns=cov.columns)
 
-    Correlations move slowly, so a long window gives a stable estimate, and the
+
+def _lw_covariance(prices: pd.DataFrame) -> pd.DataFrame:
+    """Ledoit-Wolf covariance of the last three years of daily returns, annualised.
+
+    A long window gives stable estimates of how the ETFs move together, and the
     shrinkage stops the optimiser from trusting pairs that look unrelated by
-    chance. Volatilities come separately from the machine-learning forecast.
+    chance. This is the covariance behind the strategic core of the portfolio.
     """
-    returns = daily_returns(prices).tail(COV_LOOKBACK_DAYS)
-    covariance = ledoit_wolf_cov(returns, TRADING_DAYS)
-    spread = np.sqrt(np.diag(covariance))
-    return covariance / np.outer(spread, spread)
+    return ledoit_wolf_cov(daily_returns(prices).tail(COV_LOOKBACK_DAYS), TRADING_DAYS)
 
 
 def _build_state(snapshot: _Snapshot) -> _ModelState:
-    """Fit the forecasting models and derive the covariance matrix and equilibrium returns."""
+    """Fit the forecasting models and derive the two covariance matrices.
+
+    The machine-learning forecast is good at volatility, so it supplies the
+    volatilities; the slow Ledoit-Wolf matrix supplies the correlations.
+    """
     predicted = forecast.forecast(snapshot.prices, snapshot.macro)
-    cov = cov_from_vol_and_corr(predicted["vol"], _lw_correlation(snapshot.prices))
-    reference = pd.Series(REFERENCE_WEIGHTS).reindex(list(TICKERS))
-    prior = implied_equilibrium_returns(cov, reference, RISK_AVERSION)
-    return _ModelState(snapshot, predicted, cov, prior, risk_free_annual_latest(snapshot.macro))
+    lw_cov = _lw_covariance(snapshot.prices)
+    ml_cov = cov_from_vol_and_corr(predicted["vol"], _correlation(lw_cov))
+    return _ModelState(snapshot, predicted, lw_cov, ml_cov, risk_free_annual_latest(snapshot.macro))
 
 
 def _state() -> _ModelState:
@@ -301,9 +315,10 @@ def _round_weights(weights: pd.Series) -> pd.Series:
     Plain rounding of 14 weights can leave the total a few millionths off. The
     largest-remainder method rounds everything down to a whole number of
     millionths, then hands the missing millionths to the weights that lost the
-    most.
+    most. Solver dust (a weight of -1e-12) is cleaned first.
     """
-    scaled = weights.to_numpy(dtype=float) * _WEIGHT_UNITS
+    clean = weights.clip(lower=0.0)
+    scaled = clean.to_numpy(dtype=float) / float(clean.sum()) * _WEIGHT_UNITS
     units = np.floor(scaled).astype(int)
     shortfall = _WEIGHT_UNITS - int(units.sum())
     for position in np.argsort(-(scaled - units), kind="stable")[:shortfall]:
@@ -312,16 +327,18 @@ def _round_weights(weights: pd.Series) -> pd.Series:
 
 
 def _holdings(
-    weights: pd.Series, state: _ModelState, posterior: pd.Series, amount: float
+    weights: pd.Series, core: pd.Series, built: Construction, state: _ModelState, amount: float
 ) -> list[dict]:
     """One row per ETF, largest weight first, with the evidence behind its weight.
 
-    ``prior_return`` is what the market portfolio implies, ``ml_view`` is the
-    machine-learning forecast and ``posterior_return`` is the blend actually
-    used. All three are total returns (risk-free rate added back).
-    ``risk_contribution`` is the share of portfolio variance the holding causes.
+    ``weight`` is the final weight and ``core_weight`` the weight before the
+    risk overlay. ``prior_return`` is what the market portfolio implies,
+    ``ml_view`` is the machine-learning forecast and ``posterior_return`` is the
+    blend the core was built from. All three are total returns (risk-free rate
+    added back). ``risk_contribution`` is the share of the final portfolio's
+    forecast variance that the holding causes.
     """
-    risk = risk_contributions(weights, state.cov)
+    risk = risk_contributions(weights, state.ml_cov)
     rows = []
     for ticker in TICKERS:
         asset = ASSET_BY_TICKER[ticker]
@@ -330,10 +347,11 @@ def _holdings(
             "name": asset.name,
             "asset_class": asset.asset_class,
             "weight": weights[ticker],
+            "core_weight": core[ticker],
             "amount": round(weights[ticker] * amount, 2),
-            "prior_return": state.risk_free + state.prior[ticker],
+            "prior_return": state.risk_free + built.prior[ticker],
             "ml_view": state.risk_free + state.forecast["views"][ticker],
-            "posterior_return": posterior[ticker],
+            "posterior_return": state.risk_free + built.posterior[ticker],
             "ml_vol": state.forecast["vol"][ticker],
             "hist_vol": state.forecast["vol_hist"][ticker],
             "risk_contribution": risk[ticker],
@@ -351,19 +369,63 @@ def _by_class(weights: pd.Series) -> list[dict]:
     return [{"asset_class": name, "weight": weight} for name, weight in ranked]
 
 
-def _profile_points(mu: pd.Series, cov: pd.DataFrame, risk_free: float) -> list[dict]:
-    """Risk and return of the best portfolio for each of the five standard profiles."""
+def _overlay_block(built: Construction, target_vol: float) -> dict:
+    """What the risk overlay did, in numbers and in one plain sentence.
+
+    The overlay de-risks (``scale`` below 1) only when the machine-learning
+    forecast puts the core's volatility above the client's budget. ``scale`` is
+    the share of the core that is kept; the rest moves into ``into``.
+    """
+    scale = round(built.scale, DIGITS)
+    applied = scale < 1.0
+    forecast_text = f"The model forecasts {built.core_forecast_vol:.1%} volatility for the core mix"
+    if applied:
+        sentence = (
+            f"{forecast_text}, above your {target_vol:.1%} budget, so {1.0 - scale:.1%} of the portfolio "
+            f"is moved into short-term Treasuries ({OVERLAY_ASSET})."
+        )
+    else:
+        sentence = f"{forecast_text}, within your {target_vol:.1%} budget, so no risk overlay is needed."
+    return {
+        "core_forecast_vol": built.core_forecast_vol,
+        "scale": scale,
+        "applied": applied,
+        "into": OVERLAY_ASSET,
+        "explanation": sentence,
+    }
+
+
+def _frontier(posterior: pd.Series, lw_cov: pd.DataFrame, risk_free: float) -> list[dict]:
+    """The efficient frontier of the strategic view: best return at each level of risk, safest to riskiest."""
+    return [
+        {"volatility": point["volatility"], "return": risk_free + point["return"]}
+        for point in efficient_frontier(posterior, lw_cov, FRONTIER_POINTS)
+    ]
+
+
+def _profile_points(posterior: pd.Series, lw_cov: pd.DataFrame, risk_free: float) -> list[dict]:
+    """Risk and return of the strategic core of each of the five standard profiles."""
     points = []
     for profile in PROFILES:
-        weights = max_return_for_vol(mu, cov, profile["target_vol"])
-        stats = portfolio_stats(weights, mu, cov, risk_free)
+        core = max_return_for_vol(posterior, lw_cov, profile["target_vol"])
+        stats = portfolio_stats(core, posterior, lw_cov)
         points.append({
             "level": profile["level"],
             "name": profile["name"],
             "volatility": stats["volatility"],
-            "return": stats["return"],
+            "return": risk_free + stats["return"],
         })
     return points
+
+
+def _asset_points(posterior: pd.Series, lw_cov: pd.DataFrame, risk_free: float) -> list[dict]:
+    """Each ETF on its own: Ledoit-Wolf volatility and posterior return."""
+    spread = np.sqrt(np.diag(lw_cov.to_numpy(dtype=float)))
+    volatility = pd.Series(spread, index=lw_cov.index)
+    return [
+        {"ticker": ticker, "volatility": volatility[ticker], "return": risk_free + posterior[ticker]}
+        for ticker in TICKERS
+    ]
 
 
 def _projection(amount: float, expected_return: float, volatility: float) -> dict:
@@ -394,15 +456,22 @@ def _projection(amount: float, expected_return: float, volatility: float) -> dic
 
 def _method_notes(view_confidence: float) -> dict:
     """Plain-English description of how the numbers were produced, with the settings used."""
+    years = COV_LOOKBACK_DAYS // TRADING_DAYS
     return {
-        "covariance": f"ML volatility x Ledoit-Wolf correlation ({COV_LOOKBACK_DAYS // TRADING_DAYS}y)",
+        "covariance": f"Strategic core: Ledoit-Wolf ({years}y). Risk overlay: ML volatility x Ledoit-Wolf correlation",
         "expected_returns": "Black-Litterman: equilibrium prior + ML views",
         "view_confidence": view_confidence,
         "tau": BL_TAU,
         "risk_aversion": RISK_AVERSION,
         "max_weight": MAX_WEIGHT,
+        "rebalance_band": REBALANCE_BAND,
         "model_version": MODEL_VERSION,
     }
+
+
+def _timestamp() -> str:
+    """The current time in UTC, to the second, as ISO 8601 text."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def build_portfolio(
@@ -419,11 +488,21 @@ def build_portfolio(
     returns move from the market-implied prior toward the machine-learning
     views: 0 ignores the views and 1 follows them almost completely.
 
-    The weights maximise expected return subject to portfolio volatility not
-    exceeding the target, with no more than ``MAX_WEIGHT`` in any ETF and no
-    short positions. If the target is lower than the safest achievable mix, the
-    safest mix is returned (and its volatility will be above the target); if
-    it is higher than the riskiest mix, the highest-return mix is returned.
+    The weights are built by ``construction.harbour_construction``: the highest
+    expected-return mix that keeps the Ledoit-Wolf volatility within the target,
+    with no more than ``MAX_WEIGHT`` in any ETF and no short positions, followed
+    by the machine-learning risk overlay that moves money into short-term
+    Treasuries when the forecast volatility of that mix exceeds the target. A
+    fresh recommendation is not subject to the rebalancing band, which only
+    governs later rebalancing. If the target is lower than the safest achievable
+    mix, the safest mix is the core. If even the short-term Treasury ETF is
+    forecast to be riskier than the budget, no mix can meet it and the overlay
+    only scales the core down in proportion.
+
+    ``volatility`` is the machine-learning forecast volatility of the final
+    weights. The frontier, profile points and asset points show the strategic
+    view (Ledoit-Wolf covariance and Black-Litterman returns), so they are on a
+    slightly different footing from ``volatility``.
 
     Returns the ``/api/portfolio`` payload described in SPEC.md. Raises
     ``InvalidRequest`` for inputs outside the allowed ranges and
@@ -432,19 +511,15 @@ def build_portfolio(
     _validate_request(level, target_vol, amount, view_confidence)
     profile_level, profile_name, target = _resolve_profile(level, target_vol)
     state = _state()
-    risk_free = state.risk_free
 
-    excess = black_litterman(state.prior, state.cov, state.forecast["views"], view_confidence, BL_TAU)
-    mu = excess + risk_free
-    optimal = max_return_for_vol(mu, state.cov, target)
-    stats = portfolio_stats(optimal, mu, state.cov, risk_free)
-    weights = _round_weights(optimal)
+    built = harbour_construction(state.lw_cov, state.ml_cov, state.forecast["views"], view_confidence, target)
+    weights, core = _round_weights(built.weights), _round_weights(built.core)
+    total_returns = state.risk_free + built.posterior
+    stats = portfolio_stats(weights, total_returns, state.ml_cov, state.risk_free)
 
-    frontier = efficient_frontier(mu, state.cov, FRONTIER_POINTS)
-    asset_vol = pd.Series(np.sqrt(np.diag(state.cov)), index=state.cov.index)
     return json_safe({
         "advice_id": str(uuid.uuid4()),
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_utc": _timestamp(),
         "asof": state.forecast["asof"].strftime("%Y-%m-%d"),
         "level": profile_level,
         "profile_name": profile_name,
@@ -453,15 +528,14 @@ def build_portfolio(
         "expected_return": stats["return"],
         "volatility": stats["volatility"],
         "sharpe": stats["sharpe"],
-        "risk_free": risk_free,
-        "holdings": _holdings(weights, state, mu, float(amount)),
+        "risk_free": state.risk_free,
+        "holdings": _holdings(weights, core, built, state, float(amount)),
         "by_class": _by_class(weights),
-        "frontier": [{"volatility": p["volatility"], "return": p["return"]} for p in frontier],
-        "profile_points": _profile_points(mu, state.cov, risk_free),
-        "asset_points": [
-            {"ticker": ticker, "volatility": asset_vol[ticker], "return": mu[ticker]} for ticker in TICKERS
-        ],
+        "frontier": _frontier(built.posterior, state.lw_cov, state.risk_free),
+        "profile_points": _profile_points(built.posterior, state.lw_cov, state.risk_free),
+        "asset_points": _asset_points(built.posterior, state.lw_cov, state.risk_free),
         "projection": _projection(float(amount), stats["return"], stats["volatility"]),
+        "overlay": _overlay_block(built, target),
         "method": _method_notes(view_confidence),
     })
 
@@ -547,23 +621,57 @@ def market_overview() -> dict:
 _AUDIT_LOCK = threading.Lock()
 
 
-def _audit_record(portfolio: dict) -> dict:
+def _is_default_method(portfolio: dict) -> bool:
+    """True if the recommendation used the firm's own settings.
+
+    A reviewer wants to find advice where the caller changed the method: a
+    different confidence in the machine-learning views, or a volatility target
+    other than the one the assessed profile sets. A custom target without a
+    profile is never the default method.
+    """
+    if portfolio["profile_name"] == CUSTOM_PROFILE_NAME:
+        return False
+    profile_target = profile_for_level(portfolio["level"])["target_vol"]
+    return (
+        math.isclose(portfolio["target_vol"], profile_target, abs_tol=1e-9)
+        and math.isclose(portfolio["method"]["view_confidence"], VIEW_CONFIDENCE, abs_tol=1e-9)
+    )
+
+
+def _advice_record(portfolio: dict, profile_id: str | None) -> dict:
     """The fields kept for each recommendation, enough to reproduce and review it later.
 
-    The advice reference, time, inputs (level, volatility target, amount,
-    confidence in the views), the resulting weights, the model version and the
+    The advice reference and the profile assessment it followed (``None`` when
+    the profile was picked by hand), the time, the inputs (level, volatility
+    target, amount, confidence in the views, whether the method was the
+    default), the resulting weights and overlay scale, the model version and the
     date of the data used.
     """
     return {
+        "event": "advice",
         "advice_id": portfolio["advice_id"],
+        "profile_id": profile_id,
         "timestamp_utc": portfolio["timestamp_utc"],
         "level": portfolio["level"],
         "target_vol": portfolio["target_vol"],
         "amount": portfolio["amount"],
         "view_confidence": portfolio["method"]["view_confidence"],
+        "method_default": _is_default_method(portfolio),
         "weights": {holding["ticker"]: holding["weight"] for holding in portfolio["holdings"]},
+        "overlay_scale": portfolio["overlay"]["scale"],
         "model_version": portfolio["method"]["model_version"],
         "data_asof": portfolio["asof"],
+    }
+
+
+def _profile_record(answers: dict[str, int], result: dict, profile_id: str) -> dict:
+    """The fields kept for each suitability assessment: the answers and what they led to."""
+    return {
+        "event": "profile",
+        "profile_id": profile_id,
+        "timestamp_utc": _timestamp(),
+        "answers": dict(answers),
+        "result": {key: result[key] for key in PROFILE_RESULT_FIELDS},
     }
 
 
@@ -576,27 +684,46 @@ def _needs_line_break(path: Path) -> bool:
         return handle.read(1) != b"\n"
 
 
-def record_advice(portfolio: dict) -> dict:
-    """Append one JSON line describing ``portfolio`` to the advice log and return the record.
+def _append_record(record: dict) -> dict:
+    """Append one JSON line to the audit log and return the record as written.
 
     Records are never edited or deleted by the application, so the file is a
-    record of what was recommended, when, and from which data and model. The
-    folder is created if needed. If a previous write left a half-written last
-    line, the new record starts on a fresh line so that it is not damaged too.
-    Raises ``OSError`` if the log cannot be written.
+    record of what was assessed and recommended, when, and from which data and
+    model. The folder is created if needed. If a previous write left a
+    half-written last line, the new record starts on a fresh line so that it is
+    not damaged too. Raises ``OSError`` if the log cannot be written.
     """
-    record = _audit_record(portfolio)
-    line = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+    clean = json_safe(record)
+    line = json.dumps(clean, separators=(",", ":"), allow_nan=False) + "\n"
     with _AUDIT_LOCK:
         AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         prefix = "\n" if _needs_line_break(AUDIT_LOG_PATH) else ""
         with AUDIT_LOG_PATH.open("ab") as handle:
             handle.write((prefix + line).encode("utf-8"))
-    return record
+    return clean
+
+
+def record_profile(answers: dict[str, int], result: dict) -> dict:
+    """Log a suitability assessment and return the record, whose ``profile_id`` identifies it.
+
+    ``result`` is the output of ``risk_profile.score_answers`` for ``answers``.
+    The questionnaire answers are the client's own financial details, so the
+    log file is excluded from version control.
+    """
+    return _append_record(_profile_record(answers, result, str(uuid.uuid4())))
+
+
+def record_advice(portfolio: dict, profile_id: str | None = None) -> dict:
+    """Log a recommendation and return the record.
+
+    ``profile_id`` links the advice to the assessment it followed, or is
+    ``None`` when the client picked a profile by hand.
+    """
+    return _append_record(_advice_record(portfolio, profile_id))
 
 
 def read_audit(limit: int = 20) -> list[dict]:
-    """The most recent ``limit`` audit records, newest first.
+    """The most recent ``limit`` audit records (profile and advice events), newest first.
 
     A missing log gives an empty list. Lines that are not valid JSON objects
     (for example a truncated write) are skipped rather than failing the whole read.

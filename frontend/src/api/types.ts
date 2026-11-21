@@ -64,6 +64,8 @@ export interface ProfileResult {
   caps_applied: string[];
   reasons: string[];
   warnings: string[];
+  /** Identifies this assessment in the audit log; pass it to the portfolio request to link the advice to it. */
+  profile_id?: string;
 }
 
 /* ---------- Portfolio ---------- */
@@ -73,13 +75,18 @@ export interface PortfolioRequest {
   amount: number;
   target_vol: number | null;
   view_confidence: number;
+  /** The `profile_id` of the assessment this request follows; leave out (or null) when the level was picked by hand. */
+  profile_id?: string | null;
 }
 
 export interface Holding {
   ticker: string;
   name: string;
   asset_class: string;
+  /** Final weight, after the risk overlay. */
   weight: number;
+  /** Weight of the strategic core, before the risk overlay. */
+  core_weight?: number;
   /** Currency amount allocated to this holding. */
   amount: number;
   /** Equilibrium (market-implied) total return. */
@@ -130,7 +137,26 @@ export interface MethodNotes {
   tau: number;
   risk_aversion: number;
   max_weight: number;
+  /** Rebalancing band as a fraction of the portfolio (0.05 = five percentage points). */
+  rebalance_band?: number;
   model_version: string;
+}
+
+/**
+ * What the machine-learning risk overlay did. When the model forecasts that the core mix will be riskier than the
+ * client's budget, only `scale` of the core is kept and the rest is held in `into` (short-term Treasuries).
+ */
+export interface Overlay {
+  /** Forecast volatility of the core mix before the overlay (annual fraction). */
+  core_forecast_vol: number;
+  /** Share of the core that is kept, in (0, 1]; 1 means no de-risking. */
+  scale: number;
+  /** True when `scale` is below 1. */
+  applied: boolean;
+  /** Ticker that absorbs the de-risked share. */
+  into: string;
+  /** One plain-English sentence describing the decision. */
+  explanation: string;
 }
 
 export interface PortfolioResponse {
@@ -152,6 +178,7 @@ export interface PortfolioResponse {
   profile_points: ProfilePoint[];
   asset_points: AssetPoint[];
   projection: Projection;
+  overlay?: Overlay;
   method: MethodNotes;
 }
 

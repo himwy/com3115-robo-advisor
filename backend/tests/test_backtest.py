@@ -1,8 +1,10 @@
-"""Tests for robo.backtest: calendar, weights, look-ahead, costs, drift, metrics and the JSON payload.
+"""Tests for robo.backtest: calendar, weights, look-ahead, band, costs, drift, metrics and the JSON payload.
 
 Metrics and the simulation are checked on small synthetic inputs whose answers can
 be worked out by hand.  The weight, look-ahead and payload checks use one full run
-on the committed data snapshot (about twenty seconds, shared by the whole module).
+on the committed data snapshot (about thirty seconds, shared by the whole module).
+Every Harbour strategy must come out of ``construction.harbour_construction``, so
+the strategy tests compare against that function directly.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import pandas as pd
 import pytest
 
 from robo import backtest as bt
+from robo import construction as cn
 from robo import forecast as fc
 from robo.config import (
     BACKTEST_START,
@@ -22,6 +25,10 @@ from robo.config import (
     COV_LOOKBACK_DAYS,
     MAX_WEIGHT,
     MONTHS,
+    OVERLAY_ASSET,
+    REBALANCE_BAND,
+    REFERENCE_WEIGHTS,
+    RISK_AVERSION,
     SAMPLE_MEAN_LOOKBACK_MONTHS,
     TICKERS,
     TRADING_DAYS,
@@ -29,12 +36,15 @@ from robo.config import (
     VIEW_CONFIDENCE,
 )
 from robo.data import daily_returns, monthly_returns
-from robo.optimizer import min_variance
+from robo.optimizer import black_litterman, implied_equilibrium_returns, max_return_for_vol
 from robo.risk_profile import PROFILES
 
 ALL_KEYS = ["equal_weight", "sixty_forty", "max_sharpe_sample", "min_variance",
             "robo_1", "robo_2", "robo_3", "robo_4", "robo_5",
-            "abl_no_ml", "abl_vol_only", "abl_conf_50", "abl_conf_100"]
+            "abl_v1", "abl_no_overlay", "abl_ewma_overlay", "abl_no_views", "abl_no_band", "abl_conf_100"]
+OVERLAY_KEYS = ["robo_1", "robo_2", "robo_3", "robo_4", "robo_5",
+                "abl_ewma_overlay", "abl_no_views", "abl_no_band", "abl_conf_100"]     # strategies with a risk overlay
+BAND_FREE_KEYS = ["equal_weight", "sixty_forty", "max_sharpe_sample", "min_variance", "abl_v1", "abl_no_band"]
 METRIC_KEYS = {"cagr", "volatility", "sharpe", "sortino", "max_drawdown", "calmar", "var_95", "cvar_95",
                "avg_turnover", "total_return", "best_month", "worst_month"}
 SPOT_DATES = ["2012-03-30", "2015-06-30", "2020-03-31", "2026-09-30"]   # first, calm, crash, last rebalance
@@ -68,7 +78,11 @@ def _metrics(returns: pd.Series, rf: float = 0.0, turnover=()) -> dict:
 
 def _weights_at(date: str, prices, macro, predictions) -> dict[str, pd.Series]:
     snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, predictions)
-    return {s.key: s.weights(snapshot) for s in bt.build_strategies()}
+    return {s.key: s.decide(snapshot).weights for s in bt.build_strategies()}
+
+
+def _volatility(w: pd.Series, cov: pd.DataFrame) -> float:
+    return float(np.sqrt(w @ cov @ w))
 
 
 # ------------------------------------------------------------------ strategies and calendar
@@ -84,6 +98,22 @@ def test_strategy_list_follows_the_spec():
     assert all(s.target_vol is None for s in strategies if s.group == "benchmark")
     assert [s.label for s in strategies[4:9]] == [f"Harbour {p['name']}" for p in PROFILES]
     assert strategies[0].label == "Equal weight (1/N)" and strategies[1].label == "60/40 (SPY/AGG)"
+
+
+def test_every_strategy_has_a_one_sentence_description():
+    for strategy in bt.build_strategies():
+        text = strategy.description
+        assert text.endswith(".") and 30 < len(text) < 260, strategy.key
+        assert text.count(". ") == 0, strategy.key                          # one sentence
+
+
+def test_benchmarks_and_the_two_ablations_without_a_band_rebalance_fully_every_month():
+    by_key = {s.key: s for s in bt.build_strategies()}
+    for key in ALL_KEYS:
+        expected = 0.0 if key in BAND_FREE_KEYS else REBALANCE_BAND
+        assert by_key[key].band == expected, key
+    assert REBALANCE_BAND == 0.05
+    assert {k for k, s in by_key.items() if s.overlay} == set(OVERLAY_KEYS)
 
 
 def test_month_label_is_the_calendar_month_end():
@@ -120,10 +150,11 @@ def test_window_needs_a_full_holding_period_after_the_last_forecast(prices, nest
 
 def test_targets_exist_for_every_strategy_and_rebalance(run, prices, nested):
     dates, _ = bt.backtest_window(prices.index, nested.predictions)
-    assert set(run.targets) == set(ALL_KEYS)
+    assert set(run.targets) == set(ALL_KEYS) == set(run.scales)
     for key, targets in run.targets.items():
         assert targets.index.equals(dates), key
         assert list(targets.columns) == list(TICKERS), key
+        assert run.scales[key].index.equals(dates), key
 
 
 def test_weights_are_valid_at_every_rebalance(run):
@@ -132,8 +163,10 @@ def test_weights_are_valid_at_every_rebalance(run):
         assert np.isfinite(w).all(), key
         assert (w >= 0.0).all(), key
         np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-9, err_msg=key)
-        if key != "sixty_forty":                                         # 60/40 is a fixed rule, not capped
-            assert (w <= MAX_WEIGHT + 1e-9).all(), key
+        if key == "sixty_forty":                                         # 60/40 is a fixed rule, not capped
+            continue
+        capped = targets.drop(columns=OVERLAY_ASSET) if key in OVERLAY_KEYS else targets   # only the overlay may pass the cap
+        assert (capped.to_numpy() <= MAX_WEIGHT + 1e-9).all(), key
 
 
 def test_the_optimiser_never_needed_its_fallback(run):
@@ -147,37 +180,96 @@ def test_fixed_rule_benchmarks_hold_the_same_weights_every_month(run):
     assert (sixty_forty.drop(columns=["SPY", "AGG"]) == 0.0).all().all()
 
 
-def test_each_profile_stays_inside_its_forecast_volatility_budget(prices, macro, nested):
-    for date in SPOT_DATES:
-        snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions)
-        floor = min_variance(snapshot.ml_cov)
-        floor_vol = float(np.sqrt(floor @ snapshot.ml_cov @ floor))
-        for profile in PROFILES:
-            w = bt.harbour_weights(snapshot.ml_cov, snapshot.views, VIEW_CONFIDENCE, profile["target_vol"])
-            vol = float(np.sqrt(w @ snapshot.ml_cov @ w))
-            assert vol <= max(profile["target_vol"], floor_vol) + 1e-4, (date, profile["level"])
+@pytest.mark.parametrize("date", SPOT_DATES)
+def test_each_profile_is_built_by_the_construction_module_and_stays_inside_its_forecast_budget(date, prices, macro, nested):
+    snapshot = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions)
+    strategies = {s.key: s for s in bt.build_strategies()}
+    for profile in PROFILES:
+        key = f"robo_{profile['level']}"
+        built = cn.harbour_construction(snapshot.lw_cov, snapshot.ml_cov, snapshot.views, VIEW_CONFIDENCE,
+                                        profile["target_vol"])
+        chosen = strategies[key].decide(snapshot)
+        pd.testing.assert_series_equal(chosen.weights, built.weights, check_names=False, rtol=0, atol=1e-12)
+        assert chosen.scale == built.scale
+        assert _volatility(built.weights, snapshot.ml_cov) <= profile["target_vol"] + 1e-6, (date, key)
 
 
-def test_ablations_switch_off_exactly_the_ingredient_they_name(prices, macro, nested):
+def test_the_overlay_lifts_short_term_treasuries_in_the_crash_and_never_exceeds_a_full_core(run):
+    crash = run.scales["robo_3"].loc["2020-03-31"]
+    assert crash < 0.7 and run.targets["robo_3"].loc["2020-03-31", OVERLAY_ASSET] > MAX_WEIGHT
+    for key in OVERLAY_KEYS:
+        shy = run.targets[key][OVERLAY_ASSET]
+        assert (shy >= 1.0 - run.scales[key] - 1e-9).all(), key           # at least the removed share sits in SHY
+        assert run.scales[key].between(0.0, 1.0, inclusive="right").all(), key
+        assert (run.scales[key] < 1.0).any(), key                         # every overlay strategy de-risks sometimes
+    for key in set(ALL_KEYS) - set(OVERLAY_KEYS):
+        assert (run.scales[key] == 1.0).all(), key
+
+
+@pytest.mark.parametrize("date", SPOT_DATES)
+def test_each_ablation_is_the_construction_with_exactly_one_choice_changed(date, prices, macro, nested):
+    s = bt.snapshot_at(pd.Timestamp(date), prices, macro, nested.predictions)
+    weights = {strategy.key: strategy.decide(s).weights for strategy in bt.build_strategies()}
+    budget = 0.10
+
+    def build(confidence=VIEW_CONFIDENCE, overlay=None):
+        return cn.harbour_construction(s.lw_cov, s.ml_cov, s.views, confidence, budget, overlay_vol_cov=overlay)
+
+    def same(key, expected):
+        pd.testing.assert_series_equal(weights[key], expected, check_names=False, rtol=0, atol=1e-12, obj=key)
+
+    same("robo_3", build().weights)
+    same("abl_no_band", build().weights)                                   # the band acts in the simulation, not the target
+    same("abl_no_overlay", build().core)
+    same("abl_ewma_overlay", build(overlay=s.ewma_cov).weights)
+    same("abl_no_views", build(confidence=0.0).weights)
+    same("abl_conf_100", build(confidence=1.0).weights)
+    # v1: the ML covariance used for the prior, the posterior and the constraint, with no overlay.
+    reference = pd.Series(REFERENCE_WEIGHTS).reindex(s.ml_cov.index)
+    prior = implied_equilibrium_returns(s.ml_cov, reference, RISK_AVERSION)
+    same("abl_v1", max_return_for_vol(black_litterman(prior, s.ml_cov, s.views, VIEW_CONFIDENCE), s.ml_cov, budget))
+
+
+def test_ablations_react_only_to_the_inputs_they_are_built_from(prices, macro, nested):
     date = pd.Timestamp("2018-06-29")
     base = _weights_at(date, prices, macro, nested.predictions)
     flipped = nested.predictions.assign(ret_pred=0.02 - nested.predictions["ret_pred"])
     other_views = _weights_at(date, prices, macro, flipped)
-    for key in ("abl_no_ml", "abl_vol_only", "equal_weight", "min_variance", "max_sharpe_sample"):
+    for key in ("abl_no_views", "equal_weight", "sixty_forty", "min_variance", "max_sharpe_sample"):
         pd.testing.assert_series_equal(base[key], other_views[key], rtol=0, atol=1e-12)
-    for key in ("robo_3", "abl_conf_50", "abl_conf_100"):
+    for key in ("robo_3", "abl_v1", "abl_no_overlay", "abl_ewma_overlay", "abl_conf_100", "abl_no_band"):
         assert (base[key] - other_views[key]).abs().max() > 1e-3, key
 
-    longer_vol = nested.predictions.assign(vol_pred=nested.predictions["vol_pred"] * 1.4)
-    other_vol = _weights_at(date, prices, macro, longer_vol)
-    pd.testing.assert_series_equal(base["abl_no_ml"], other_vol["abl_no_ml"], rtol=0, atol=1e-12)
-    assert (base["abl_vol_only"] - other_vol["abl_vol_only"]).abs().max() > 1e-3
+    wilder = nested.predictions.assign(vol_pred=nested.predictions["vol_pred"] * 3.0)
+    other_vol = _weights_at(date, prices, macro, wilder)
+    for key in ("abl_no_overlay", "abl_ewma_overlay", "equal_weight", "min_variance", "max_sharpe_sample"):
+        pd.testing.assert_series_equal(base[key], other_vol[key], rtol=0, atol=1e-12)
+    for key in ("robo_3", "abl_v1", "abl_no_views", "abl_conf_100", "abl_no_band"):
+        assert (base[key] - other_vol[key]).abs().max() > 1e-3, key
 
 
-def test_more_confidence_in_the_views_moves_the_portfolio_further_from_the_no_views_one(prices, macro, nested):
-    weights = _weights_at("2018-06-29", prices, macro, nested.predictions)
-    gap = {k: (weights[k] - weights["abl_vol_only"]).abs().sum() for k in ("robo_3", "abl_conf_50", "abl_conf_100")}
-    assert 0 < gap["robo_3"] < gap["abl_conf_50"] < gap["abl_conf_100"]
+def test_more_confidence_in_the_views_moves_the_core_further_from_the_no_views_one(prices, macro, nested):
+    s = bt.snapshot_at(pd.Timestamp("2018-06-29"), prices, macro, nested.predictions)
+    cores = {c: cn.harbour_construction(s.lw_cov, s.ml_cov, s.views, c, 0.10).core for c in (0.0, 0.25, 1.0)}
+    assert 0 < (cores[0.25] - cores[0.0]).abs().sum() < (cores[1.0] - cores[0.0]).abs().sum()
+
+
+def test_ewma_volatility_follows_the_riskmetrics_recursion():
+    returns = np.array([0.01, -0.02, 0.015, 0.0, -0.005, 0.02])
+    prices = pd.DataFrame({"X": 100.0 * np.exp(np.cumsum(np.r_[0.0, returns]))},
+                          index=pd.bdate_range("2020-01-01", periods=len(returns) + 1))
+    variance = returns[0] ** 2
+    for r in returns[1:]:
+        variance = 0.94 * variance + 0.06 * r ** 2
+    assert bt.ewma_volatility(prices)["X"] == pytest.approx(np.sqrt(variance * TRADING_DAYS), rel=1e-12)
+
+
+def test_the_ewma_covariance_uses_the_forecast_modules_ewma_volatility_and_the_ledoit_wolf_correlation(prices, macro, nested):
+    date = pd.Timestamp("2019-05-31")
+    s = bt.snapshot_at(date, prices, macro, nested.predictions)
+    expected = fc.features_asof(prices, macro, date)["ewma_vol"]
+    np.testing.assert_allclose(np.sqrt(np.diag(s.ewma_cov)), expected.to_numpy(), rtol=1e-9)
+    np.testing.assert_allclose(bt._correlation(s.ewma_cov).to_numpy(), bt._correlation(s.lw_cov).to_numpy(), atol=1e-6)
 
 
 # ------------------------------------------------------------------ snapshot inputs
@@ -253,9 +345,10 @@ def test_weights_do_not_change_when_everything_after_the_date_is_replaced_by_noi
 
 def test_targets_are_reproducible(run, prices, macro, nested):
     dates = run.targets["robo_3"].index[:6]
-    again, _ = bt.build_targets(bt.build_strategies(), dates, prices, macro, nested.predictions)
+    again = bt.build_targets(bt.build_strategies(), dates, prices, macro, nested.predictions)
     for key in ALL_KEYS:
-        pd.testing.assert_frame_equal(again[key], run.targets[key].loc[dates], rtol=0, atol=1e-12)
+        pd.testing.assert_frame_equal(again.weights[key], run.targets[key].loc[dates], rtol=0, atol=1e-12)
+        pd.testing.assert_series_equal(again.scales[key], run.scales[key].loc[dates], rtol=0, atol=1e-12)
 
 
 # ------------------------------------------------------------------ simulation: drift and costs
@@ -295,6 +388,50 @@ def test_an_unchanged_portfolio_costs_nothing_and_a_single_rebalance_has_no_turn
     assert len(only_one.turnover) == 0 and len(only_one.returns) == 4
 
 
+def test_inside_the_band_nothing_is_traded_and_the_drifted_holdings_carry_on():
+    returns = _toy_returns()
+    targets = pd.DataFrame(0.5, index=[returns.index[0], returns.index[2]], columns=["A", "B"])
+    sim = bt.simulate(returns, targets, returns.index[4], cost_bps=10, band=0.05)
+
+    # After day 1 the holdings are 52.4 / 47.6: 2.4 points off the new 50/50 target, inside the band.
+    drift_a, drift_b = 0.55 / 1.05, 0.50 / 1.05
+    day3 = drift_a * -0.02 + drift_b * 0.04
+    after_a, after_b = drift_a * 0.98, drift_b * 1.04
+    day4 = (after_a * 1.01 + after_b * 0.99) / (after_a + after_b) - 1.0
+    np.testing.assert_allclose(sim.returns.to_numpy(), [0.05, 0.0, day3, day4], rtol=0, atol=1e-15)
+    assert sim.turnover.iloc[0] == 0.0 and not sim.traded.iloc[0]          # no trade, no cost, no turnover
+
+
+def test_a_band_narrower_than_the_drift_trades_exactly_like_full_rebalancing():
+    returns = _toy_returns()
+    targets = pd.DataFrame(0.5, index=[returns.index[0], returns.index[2]], columns=["A", "B"])
+    narrow = bt.simulate(returns, targets, returns.index[4], cost_bps=10, band=0.02)       # drift is 2.4 points
+    full = bt.simulate(returns, targets, returns.index[4], cost_bps=10, band=0.0)
+    assert narrow.traded.iloc[0] and full.traded.iloc[0]
+    pd.testing.assert_series_equal(narrow.returns, full.returns, rtol=0, atol=0)
+    pd.testing.assert_series_equal(narrow.turnover, full.turnover, rtol=0, atol=0)
+
+
+def test_the_band_is_measured_against_the_holdings_not_against_the_previous_target():
+    index = pd.bdate_range("2020-01-06", periods=8)
+    flat = pd.DataFrame(0.0, index=index, columns=["A", "B"])
+    targets = pd.DataFrame([[0.50, 0.50], [0.54, 0.46], [0.58, 0.42]], index=[index[0], index[3], index[6]],
+                           columns=["A", "B"])
+    sim = bt.simulate(flat, targets, index[7], cost_bps=10, band=0.05)
+    # 4 points off the holdings: keep them.  Then 8 points off (but only 4 off the previous target): trade.
+    assert list(sim.traded) == [False, True]
+    assert sim.turnover.iloc[0] == 0.0 and sim.turnover.iloc[1] == pytest.approx(0.08, abs=1e-15)
+    assert sim.returns.loc[index[6]] == pytest.approx(-10 / 1e4 * 0.16, abs=1e-15)         # 16% of the portfolio traded
+    assert (sim.returns.drop(index[6]) == 0.0).all()
+
+
+def test_the_first_purchase_is_never_subject_to_the_band():
+    returns = _toy_returns()
+    targets = pd.DataFrame([[0.9, 0.1], [0.9, 0.1]], index=[returns.index[0], returns.index[2]], columns=["A", "B"])
+    sim = bt.simulate(returns, targets, returns.index[4], cost_bps=10, band=0.99)
+    assert sim.returns.iloc[0] == pytest.approx(0.9 * 0.10, abs=1e-15)               # fully invested at the target from day one
+
+
 def test_simulation_must_end_after_the_last_rebalance():
     returns = _toy_returns()
     targets = pd.DataFrame(0.5, index=[returns.index[0], returns.index[2]], columns=["A", "B"])
@@ -320,11 +457,53 @@ def test_equal_weight_daily_returns_match_buy_and_hold_on_real_prices(run, price
     assert run.simulations["equal_weight"].turnover.iloc[0] == pytest.approx(traded / 2.0, rel=1e-9)
 
 
+def _share_count_wealth(prices: pd.DataFrame, targets: pd.DataFrame, end: pd.Timestamp, band: float,
+                        cost_bps: float) -> tuple[float, list[bool]]:
+    """Independent check of the simulation: hold share counts, test the band on market values, pay costs."""
+    dates = list(targets.index)
+    price = prices.to_numpy()
+    at = {d: price[prices.index.get_loc(d)] for d in dates + [end]}
+    wealth = 1.0
+    shares = targets.iloc[0].to_numpy() * wealth / at[dates[0]]
+    traded: list[bool] = []
+    for k, date in enumerate(dates[1:], start=1):
+        values = shares * at[date]
+        wealth, weights = values.sum(), values / values.sum()
+        new_target = targets.iloc[k].to_numpy()
+        traded.append(bool(np.abs(new_target - weights).max() > band))
+        if traded[-1]:
+            wealth *= 1.0 - cost_bps / 1e4 * np.abs(new_target - weights).sum()
+            shares = new_target * wealth / at[date]
+    return float((shares * at[end]).sum()), traded
+
+
+@pytest.mark.parametrize("key", ["robo_3", "robo_5", "abl_no_band", "equal_weight"])
+def test_banded_simulation_agrees_with_an_independent_share_count_simulation(key, run, prices):
+    strategy = {s.key: s for s in run.strategies}[key]
+    wealth, traded = _share_count_wealth(prices, run.targets[key], run.end, strategy.band, TRANSACTION_COST_BPS)
+    sim = run.simulations[key]
+    assert list(sim.traded) == traded
+    assert (1.0 + sim.returns).prod() == pytest.approx(wealth, rel=1e-9)
+
+
+def test_the_band_cuts_turnover_and_the_number_of_trades_compared_with_rebalancing_in_full(run):
+    banded, full = run.simulations["robo_3"], run.simulations["abl_no_band"]
+    pd.testing.assert_frame_equal(run.targets["robo_3"], run.targets["abl_no_band"], rtol=0, atol=0)   # same targets
+    assert banded.turnover.mean() < full.turnover.mean()
+    assert full.traded.all() and 0 < banded.traded.sum() < len(banded.traded)
+    assert (banded.turnover[~banded.traded] == 0.0).all() and (banded.turnover[banded.traded] > 0.0).all()
+
+
+def test_strategies_without_a_band_trade_every_month(run):
+    for key in BAND_FREE_KEYS:
+        assert run.simulations[key].traded.all(), key
+
+
 def test_transaction_costs_strictly_reduce_returns_for_every_strategy(run, prices):
     asset_returns = daily_returns(prices)
     for strategy in run.strategies:
         costly = run.simulations[strategy.key]
-        free = bt.simulate(asset_returns, run.targets[strategy.key], run.end, cost_bps=0)
+        free = bt.simulate(asset_returns, run.targets[strategy.key], run.end, cost_bps=0, band=strategy.band)
         assert (1.0 + costly.returns).prod() < (1.0 + free.returns).prod(), strategy.key
         assert (costly.returns <= free.returns + 1e-15).all(), strategy.key
 
@@ -332,8 +511,9 @@ def test_transaction_costs_strictly_reduce_returns_for_every_strategy(run, price
 def test_cost_drag_equals_the_product_of_the_per_rebalance_costs(run, prices):
     """Costs only scale the portfolio's value, so with and without costs the weights are the same."""
     asset_returns = daily_returns(prices)
+    bands = {s.key: s.band for s in run.strategies}
     for key in ("robo_3", "equal_weight", "max_sharpe_sample"):
-        free = bt.simulate(asset_returns, run.targets[key], run.end, cost_bps=0)
+        free = bt.simulate(asset_returns, run.targets[key], run.end, cost_bps=0, band=bands[key])
         costly = run.simulations[key]
         ratio = (1.0 + costly.returns).prod() / (1.0 + free.returns).prod()
         expected = np.prod(1.0 - 2.0 * TRANSACTION_COST_BPS / 1e4 * costly.turnover.to_numpy())
@@ -466,14 +646,19 @@ def _floats(value):
 
 
 def test_payload_has_the_spec_layout(payload):
-    assert set(payload) == {"generated_at_utc", "start", "end", "cost_bps", "view_confidence", "dates",
-                            "strategies", "risk_targeting", "model_selection"}
+    assert set(payload) == {"generated_at_utc", "start", "end", "cost_bps", "view_confidence", "rebalance_band",
+                            "dates", "strategies", "risk_targeting", "model_selection"}
+    assert payload["rebalance_band"] == REBALANCE_BAND
     assert payload["start"] == "2012-03-30" and payload["end"] == "2026-10-30"
     assert payload["cost_bps"] == TRANSACTION_COST_BPS and payload["view_confidence"] == VIEW_CONFIDENCE
     assert payload["dates"][0] == payload["start"] and payload["dates"][-1] == payload["end"]
     assert [s["key"] for s in payload["strategies"]] == ALL_KEYS
     for entry in payload["strategies"]:
-        assert set(entry) == {"key", "label", "group", "target_vol", "metrics", "equity", "drawdown", "weights_last"}
+        expected = {"key", "label", "group", "target_vol", "description", "metrics", "equity", "drawdown", "weights_last"}
+        if entry["key"] in OVERLAY_KEYS:
+            expected |= {"overlay_share", "avg_scale"}
+        assert set(entry) == expected, entry["key"]
+        assert isinstance(entry["description"], str) and entry["description"].endswith(".")
         assert set(entry["metrics"]) == METRIC_KEYS
         assert len(entry["equity"]) == len(entry["drawdown"]) == len(payload["dates"])
         assert entry["equity"][0] == 1.0 and entry["drawdown"][0] == 0.0
@@ -514,6 +699,17 @@ def test_payload_metrics_are_recomputable_from_the_simulated_returns(payload, ru
             assert entry["metrics"][name] == pytest.approx(value, abs=1e-6), (entry["key"], name)
 
 
+def test_overlay_statistics_are_the_share_of_months_de_risked_and_the_average_scale(payload, run):
+    by_key = {s["key"]: s for s in payload["strategies"]}
+    for key in OVERLAY_KEYS:
+        scales = run.scales[key]
+        assert by_key[key]["overlay_share"] == pytest.approx((scales < 1.0).mean(), abs=1e-6), key
+        assert by_key[key]["avg_scale"] == pytest.approx(scales.mean(), abs=1e-6), key
+        assert 0.0 < by_key[key]["overlay_share"] < 1.0 and 0.0 < by_key[key]["avg_scale"] < 1.0, key
+    assert not {"overlay_share", "avg_scale"} & set(by_key["equal_weight"])
+    assert not {"overlay_share", "avg_scale"} & set(by_key["abl_no_overlay"])
+
+
 def test_risk_targeting_compares_realised_volatility_with_the_profile_target(payload):
     rows = payload["risk_targeting"]
     assert [r["level"] for r in rows] == [1, 2, 3, 4, 5]
@@ -522,7 +718,8 @@ def test_risk_targeting_compares_realised_volatility_with_the_profile_target(pay
     for row, profile in zip(rows, PROFILES):
         assert row["target_vol"] == profile["target_vol"]
         assert row["realized_vol"] == by_key[f"robo_{profile['level']}"]["metrics"]["volatility"]
-        assert row["ratio"] == pytest.approx(row["realized_vol"] / row["target_vol"], abs=1e-5)
+        # The volatility is rounded to 6 places before it is divided by the target, which is worth up to 5e-7 / 0.04.
+        assert row["ratio"] == pytest.approx(row["realized_vol"] / row["target_vol"], abs=2e-5)
     assert [r["realized_vol"] for r in rows] == sorted(r["realized_vol"] for r in rows)   # riskier profile, more risk
 
 
@@ -537,5 +734,6 @@ def test_committed_backtest_file_has_the_same_layout():
         pytest.skip("run python -m robo.backtest to create data/cache/backtest.json")
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert [s["key"] for s in saved["strategies"]] == ALL_KEYS
-    assert {"dates", "risk_targeting", "model_selection", "cost_bps", "view_confidence"} <= set(saved)
+    assert {"dates", "risk_targeting", "model_selection", "cost_bps", "view_confidence", "rebalance_band"} <= set(saved)
+    assert all("description" in s for s in saved["strategies"])
     assert all(len(s["equity"]) == len(saved["dates"]) for s in saved["strategies"])

@@ -133,8 +133,7 @@ def test_selection_agrees_with_a_direct_recomputation_from_past_months(short_nes
 
 # ------------------------------------------------------------ leakage
 
-def test_cutting_the_data_later_does_not_change_earlier_choices_or_forecasts(prices, macro, short_panel,
-                                                                              short_nested):
+def test_cutting_the_data_later_does_not_change_earlier_choices_or_forecasts(prices, macro, short_nested):
     full = fc.walk_forward_predictions_nested(fc.build_panel(prices, macro))
     n = len(short_nested.selection)
     assert full.selection[:n] == short_nested.selection

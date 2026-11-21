@@ -18,23 +18,27 @@ from fastapi.testclient import TestClient
 
 from robo import advisor, api, data
 from robo.api import app, create_app
-from robo.config import MAX_WEIGHT, MODEL_VERSION, TICKERS
+from robo.config import MAX_WEIGHT, MODEL_VERSION, OVERLAY_ASSET, REBALANCE_BAND, TICKERS
 from robo.risk_profile import PROFILES, QUESTIONS, score_answers
 
 PORTFOLIO_KEYS = {
     "advice_id", "timestamp_utc", "asof", "level", "profile_name", "target_vol", "amount", "expected_return",
     "volatility", "sharpe", "risk_free", "holdings", "by_class", "frontier", "profile_points", "asset_points",
-    "projection", "method",
+    "projection", "overlay", "method",
 }
 HOLDING_KEYS = {
-    "ticker", "name", "asset_class", "weight", "amount", "prior_return", "ml_view", "posterior_return",
-    "ml_vol", "hist_vol", "risk_contribution",
+    "ticker", "name", "asset_class", "weight", "core_weight", "amount", "prior_return", "ml_view",
+    "posterior_return", "ml_vol", "hist_vol", "risk_contribution",
 }
-AUDIT_KEYS = {
-    "advice_id", "timestamp_utc", "level", "target_vol", "amount", "view_confidence", "weights",
-    "model_version", "data_asof",
+PROFILE_RESULT_KEYS = {
+    "level", "profile", "capacity", "willingness", "binding", "caps_applied", "reasons", "warnings", "profile_id",
 }
-BALANCED = {"level": 3, "amount": 100000, "target_vol": None, "view_confidence": 0.25}
+ADVICE_KEYS = {
+    "event", "advice_id", "profile_id", "timestamp_utc", "level", "target_vol", "amount", "view_confidence",
+    "method_default", "weights", "overlay_scale", "model_version", "data_asof",
+}
+PROFILE_EVENT_KEYS = {"event", "profile_id", "timestamp_utc", "answers", "result"}
+BALANCED = {"level": 3, "amount": 100000, "target_vol": None, "view_confidence": 0.25, "profile_id": None}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -81,11 +85,6 @@ def balanced(client: TestClient) -> dict:
     return response.json()
 
 
-def _reachable_volatility(portfolio: dict, target: float) -> float:
-    volatilities = [point["volatility"] for point in portfolio["frontier"]]
-    return min(max(target, volatilities[0]), volatilities[-1])
-
-
 # --------------------------------------------------------------------------
 # Simple read-only endpoints
 # --------------------------------------------------------------------------
@@ -126,13 +125,18 @@ def _answers(value: int = 2) -> dict[str, int]:
     return {question["id"]: value for question in QUESTIONS}
 
 
-def test_profile_returns_the_scored_result(client):
+def test_profile_returns_the_scored_result_and_an_assessment_id(client):
     response = client.post("/api/profile", json={"answers": _answers(3)})
     assert response.status_code == 200
-    assert response.json() == score_answers(_answers(3))
-    assert set(response.json()) == {
-        "level", "profile", "capacity", "willingness", "binding", "caps_applied", "reasons", "warnings",
-    }
+    body = response.json()
+    assert set(body) == PROFILE_RESULT_KEYS
+    assert str(uuid.UUID(body["profile_id"], version=4)) == body["profile_id"]
+    assert {key: value for key, value in body.items() if key != "profile_id"} == score_answers(_answers(3))
+
+
+def test_every_assessment_gets_its_own_id(client):
+    ids = {client.post("/api/profile", json={"answers": _answers(3)}).json()["profile_id"] for _ in range(3)}
+    assert len(ids) == 3
 
 
 def test_profile_applies_the_hard_caps(client):
@@ -144,7 +148,7 @@ def test_profile_applies_the_hard_caps(client):
     assert result["caps_applied"]
 
 
-def test_profile_rejects_missing_unknown_and_invalid_answers_with_422(client):
+def test_profile_rejects_missing_unknown_and_invalid_answers_with_422(client, audit_log):
     missing = _answers()
     del missing["age"]
     response = client.post("/api/profile", json={"answers": missing})
@@ -156,6 +160,7 @@ def test_profile_rejects_missing_unknown_and_invalid_answers_with_422(client):
 
     out_of_range = {**_answers(), "age": 99}
     assert client.post("/api/profile", json={"answers": out_of_range}).status_code == 422
+    assert not audit_log.exists()   # a rejected assessment leaves no record
 
 
 @pytest.mark.parametrize("body", [
@@ -181,8 +186,11 @@ def test_portfolio_has_the_documented_shape(balanced):
     assert len(balanced["holdings"]) == 14
     assert all(set(h) == HOLDING_KEYS for h in balanced["holdings"])
     assert set(balanced["method"]) == {
-        "covariance", "expected_returns", "view_confidence", "tau", "risk_aversion", "max_weight", "model_version",
+        "covariance", "expected_returns", "view_confidence", "tau", "risk_aversion", "max_weight", "rebalance_band",
+        "model_version",
     }
+    assert balanced["method"]["rebalance_band"] == REBALANCE_BAND
+    assert set(balanced["overlay"]) == {"core_forecast_vol", "scale", "applied", "into", "explanation"}
     assert all(set(p) == {"volatility", "return"} for p in balanced["frontier"])
     assert all(set(p) == {"level", "name", "volatility", "return"} for p in balanced["profile_points"])
     assert all(set(p) == {"ticker", "volatility", "return"} for p in balanced["asset_points"])
@@ -190,15 +198,32 @@ def test_portfolio_has_the_documented_shape(balanced):
     assert all(set(c) == {"asset_class", "weight"} for c in balanced["by_class"])
 
 
-def test_portfolio_weights_are_valid_and_the_volatility_is_near_the_target(balanced):
+def test_portfolio_weights_are_valid_and_the_forecast_volatility_stays_within_the_budget(balanced):
     weights = [h["weight"] for h in balanced["holdings"]]
     assert sum(weights) == pytest.approx(1.0, abs=1e-6)
-    assert all(0.0 <= w <= MAX_WEIGHT + 1e-6 for w in weights)
+    assert all(w >= 0.0 for w in weights)
     assert weights == sorted(weights, reverse=True)
     assert sorted(h["ticker"] for h in balanced["holdings"]) == sorted(TICKERS)
-    assert balanced["volatility"] == pytest.approx(_reachable_volatility(balanced, 0.10), abs=1e-4)
+    assert balanced["volatility"] <= 0.10 + 1e-4
     assert sum(h["risk_contribution"] for h in balanced["holdings"]) == pytest.approx(1.0, abs=1e-4)
     assert sum(c["weight"] for c in balanced["by_class"]) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_the_core_is_capped_and_only_the_overlay_asset_may_exceed_the_cap(balanced):
+    assert sum(h["core_weight"] for h in balanced["holdings"]) == pytest.approx(1.0, abs=1e-6)
+    assert all(0.0 <= h["core_weight"] <= MAX_WEIGHT + 1e-6 for h in balanced["holdings"])
+    assert all(h["weight"] <= MAX_WEIGHT + 1e-6 for h in balanced["holdings"] if h["ticker"] != OVERLAY_ASSET)
+
+
+def test_the_overlay_block_matches_the_weights(balanced):
+    overlay = balanced["overlay"]
+    assert overlay["into"] == OVERLAY_ASSET
+    assert 0.0 < overlay["scale"] <= 1.0
+    assert overlay["applied"] is (overlay["scale"] < 1.0)
+    assert isinstance(overlay["explanation"], str) and "budget" in overlay["explanation"]
+    for holding in balanced["holdings"]:
+        shifted = (1.0 - overlay["scale"]) if holding["ticker"] == OVERLAY_ASSET else 0.0
+        assert holding["weight"] == pytest.approx(overlay["scale"] * holding["core_weight"] + shifted, abs=5e-6)
 
 
 def test_portfolio_frontier_ascends_and_the_projection_percentiles_are_ordered(balanced):
@@ -222,7 +247,7 @@ def test_a_custom_target_and_an_override_are_honoured(client):
     custom = client.post("/api/portfolio", json={"target_vol": 0.08}).json()
     assert custom["profile_name"] == "Custom target"
     assert custom["level"] == 2
-    assert custom["volatility"] == pytest.approx(0.08, abs=1e-4)
+    assert custom["volatility"] <= 0.08 + 1e-4
     assert custom["amount"] == 100000   # the default
 
     overridden = client.post("/api/portfolio", json={"level": 5, "target_vol": 0.05}).json()
@@ -243,6 +268,7 @@ def test_the_second_portfolio_request_takes_under_a_second(client, balanced):
     {"level": 3, "amount": 999}, {"level": 3, "amount": 100_000_001}, {"level": 3, "amount": "lots"},
     {"level": 3, "target_vol": 0.019}, {"level": 3, "target_vol": 0.251},
     {"level": 3, "view_confidence": -0.1}, {"level": 3, "view_confidence": 1.1},
+    {"level": 3, "profile_id": "not-a-uuid"}, {"level": 3, "profile_id": 7},
 ], ids=repr)
 def test_invalid_portfolio_requests_get_422_and_leave_no_audit_record(client, audit_log, body):
     response = client.post("/api/portfolio", json=body)
@@ -261,6 +287,15 @@ def test_no_recommendation_is_issued_if_the_advice_cannot_be_recorded(client, tm
     response = client.post("/api/portfolio", json=BALANCED)
     assert response.status_code == 503
     assert "could not be saved" in response.json()["detail"]
+    assert "no recommendation" in response.json()["detail"]
+
+
+def test_no_profile_is_issued_if_the_assessment_cannot_be_recorded(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(advisor, "AUDIT_LOG_PATH", tmp_path)   # a folder, not a file
+    response = client.post("/api/profile", json={"answers": _answers()})
+    assert response.status_code == 503
+    assert "could not be saved" in response.json()["detail"]
+    assert "no profile" in response.json()["detail"]
 
 
 def test_portfolio_is_503_when_there_is_no_market_data(client, monkeypatch):
@@ -281,7 +316,7 @@ def test_audit_starts_empty(client):
     assert client.get("/api/audit").json() == {"records": []}
 
 
-def test_each_portfolio_call_adds_one_audit_record_newest_first(client, audit_log):
+def test_each_portfolio_call_adds_one_advice_record_newest_first(client, audit_log):
     ids = [client.post("/api/portfolio", json={**BALANCED, "level": level}).json()["advice_id"] for level in (1, 2, 3)]
     assert len(audit_log.read_text(encoding="utf-8").splitlines()) == 3
 
@@ -289,10 +324,15 @@ def test_each_portfolio_call_adds_one_audit_record_newest_first(client, audit_lo
     assert [r["advice_id"] for r in records] == ids[::-1]
     assert [r["level"] for r in records] == [3, 2, 1]
     for record in records:
-        assert set(record) == AUDIT_KEYS
+        assert set(record) == ADVICE_KEYS
+        assert record["event"] == "advice"
+        assert record["profile_id"] is None
+        assert record["method_default"] is True
         assert record["model_version"] == MODEL_VERSION
         assert record["data_asof"] == data.load_meta()["last_date"]
         assert record["amount"] == 100000
+        assert record["view_confidence"] == 0.25
+        assert 0.0 < record["overlay_scale"] <= 1.0
         assert sum(record["weights"].values()) == pytest.approx(1.0, abs=1e-6)
 
     assert [r["advice_id"] for r in client.get("/api/audit?limit=2").json()["records"]] == ids[:0:-1]
@@ -304,6 +344,32 @@ def test_the_audit_record_matches_the_portfolio_that_was_returned(client):
     assert record["advice_id"] == portfolio["advice_id"]
     assert record["timestamp_utc"] == portfolio["timestamp_utc"]
     assert record["weights"] == {h["ticker"]: h["weight"] for h in portfolio["holdings"]}
+    assert record["overlay_scale"] == portfolio["overlay"]["scale"]
+
+
+def test_a_profile_call_adds_a_profile_record_that_the_advice_can_refer_to(client):
+    answers = _answers(3)
+    profile = client.post("/api/profile", json={"answers": answers}).json()
+    client.post("/api/portfolio", json={**BALANCED, "level": profile["level"], "profile_id": profile["profile_id"]})
+
+    advice, assessment = client.get("/api/audit").json()["records"]
+    assert set(assessment) == PROFILE_EVENT_KEYS
+    assert assessment["event"] == "profile"
+    assert assessment["profile_id"] == profile["profile_id"]
+    assert assessment["answers"] == answers
+    assert assessment["result"]["level"] == profile["level"]
+    assert set(assessment["result"]) == {"level", "capacity", "willingness", "binding", "caps_applied", "warnings"}
+    assert advice["event"] == "advice"
+    assert advice["profile_id"] == profile["profile_id"]
+
+
+def test_the_firm_default_method_is_flagged_and_changes_to_it_are_visible_in_the_log(client):
+    client.post("/api/portfolio", json=BALANCED)
+    client.post("/api/portfolio", json={**BALANCED, "view_confidence": 0.7})
+    client.post("/api/portfolio", json={**BALANCED, "target_vol": 0.08})
+    client.post("/api/portfolio", json={"target_vol": 0.08})
+    flags = [r["method_default"] for r in client.get("/api/audit").json()["records"]][::-1]
+    assert flags == [True, False, False, False]
 
 
 @pytest.mark.parametrize("limit", ["0", "201", "-1", "many"])
@@ -314,6 +380,12 @@ def test_audit_limit_must_be_between_1_and_200(client, limit):
 def test_audit_limit_bounds_are_accepted(client):
     assert client.get("/api/audit?limit=1").status_code == 200
     assert client.get("/api/audit?limit=200").status_code == 200
+
+
+def test_audit_limit_applies_to_profile_events_too(client):
+    for _ in range(3):
+        client.post("/api/profile", json={"answers": _answers()})
+    assert len(client.get("/api/audit?limit=2").json()["records"]) == 2
 
 
 def test_audit_survives_a_corrupt_line(client, audit_log):

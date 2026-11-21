@@ -9,9 +9,10 @@ Design points:
 * Validation. Request bodies are Pydantic models, so a bad request is answered
   with status 422 before any calculation starts. Missing market data is
   reported as 503 with a plain explanation.
-* Record keeping. Every successful ``POST /api/portfolio`` appends a line to the
-  advice log (see ``advisor.record_advice``). If the record cannot be written,
-  no recommendation is returned: advice that cannot be recorded should not be
+* Record keeping. Every successful ``POST /api/profile`` and ``POST /api/portfolio``
+  appends a line to the audit log (see ``advisor.record_profile`` and
+  ``advisor.record_advice``). If the record cannot be written, nothing is
+  returned: an assessment or advice that cannot be recorded should not be
   given.
 * Strict JSON. Responses never contain NaN or infinity; they are sent as null.
 * Speed. The slow step, fitting the machine-learning models, runs in a
@@ -29,11 +30,12 @@ import json
 import logging
 import mimetypes
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
@@ -97,6 +99,10 @@ class PortfolioRequest(BaseModel):
         description="Annual volatility target; overrides the level's target.",
     )
     view_confidence: float = Field(default=VIEW_CONFIDENCE, ge=0.0, le=1.0)
+    profile_id: UUID | None = Field(
+        default=None,
+        description="The profile_id returned by /api/profile, to link the advice to the assessment it followed.",
+    )
 
     @model_validator(mode="after")
     def _needs_level_or_target(self) -> PortfolioRequest:
@@ -138,6 +144,20 @@ def _existing_meta() -> dict:
         return {}
 
 
+def _save_record(write: Callable[[], dict], what: str) -> dict:
+    """Write an audit record, or refuse with 503 if the log cannot be written.
+
+    ``what`` names the outcome that is withheld ("profile" or "recommendation").
+    """
+    try:
+        return write()
+    except OSError as exc:
+        logger.exception("Could not write the audit log")
+        raise HTTPException(
+            503, f"The record could not be saved, so no {what} was issued. Please try again."
+        ) from exc
+
+
 def _warm_cache() -> None:
     """Fit the models in the background; failures are logged, never raised."""
     try:
@@ -149,6 +169,7 @@ def _warm_cache() -> None:
 
 
 def _start_warm_up() -> None:
+    """Start fitting the models in a daemon thread and return at once."""
     threading.Thread(target=_warm_cache, name="advisor-warm-up", daemon=True).start()
 
 
@@ -180,26 +201,27 @@ def questionnaire() -> dict:
 
 @router.post("/profile")
 def profile(body: ProfileRequest) -> dict:
-    """Score questionnaire answers into a risk profile (see ``risk_profile.score_answers``)."""
+    """Score questionnaire answers into a risk profile and record the assessment.
+
+    The response is the ``risk_profile.score_answers`` result plus a
+    ``profile_id`` that identifies the assessment in the audit log.
+    """
     try:
-        return score_answers(body.answers)
+        result = score_answers(body.answers)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    record = _save_record(lambda: advisor.record_profile(body.answers, result), "profile")
+    return {**result, "profile_id": record["profile_id"]}
 
 
 @router.post("/portfolio")
 def portfolio(body: PortfolioRequest) -> dict:
-    """Build a recommended portfolio and record it in the advice log."""
+    """Build a recommended portfolio and record it in the audit log."""
     result = advisor.build_portfolio(
         level=body.level, target_vol=body.target_vol, amount=body.amount, view_confidence=body.view_confidence
     )
-    try:
-        advisor.record_advice(result)
-    except OSError as exc:
-        logger.exception("Could not write the advice log")
-        raise HTTPException(
-            503, "The advice record could not be saved, so no recommendation was issued. Please try again."
-        ) from exc
+    profile_id = None if body.profile_id is None else str(body.profile_id)
+    _save_record(lambda: advisor.record_advice(result, profile_id), "recommendation")
     return result
 
 
@@ -240,7 +262,7 @@ def refresh() -> dict:
 
 @router.get("/audit")
 def audit(limit: int = Query(default=20, ge=1, le=200)) -> dict:
-    """The most recent advice records, newest first."""
+    """The most recent audit records (profile and advice events), newest first."""
     return {"records": advisor.read_audit(limit)}
 
 
