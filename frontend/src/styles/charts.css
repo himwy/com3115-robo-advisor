@@ -1,0 +1,253 @@
+/* Charts are hand-built SVG: hairline axes, monospace ticks, flat fills, a flat readout. */
+
+.figure {
+  margin: 0;
+}
+
+.chart {
+  position: relative;
+  width: 100%;
+  touch-action: pan-y;
+}
+
+.chart:focus-visible {
+  outline-offset: 4px;
+}
+
+.chart svg {
+  display: block;
+  overflow: visible;
+}
+
+.axis-line {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.tick-label {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.tick-label.is-strong {
+  fill: var(--ink);
+  font-weight: 500;
+}
+
+.axis-title {
+  fill: var(--muted-strong);
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+.cursor-line {
+  stroke: #b9b8b4;
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.cursor-dot {
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+
+.marker-label {
+  fill: var(--text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.cell-label {
+  fill: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.hit-area {
+  cursor: crosshair;
+}
+
+/* ---------- Readout ---------- */
+
+.chart-tip {
+  position: absolute;
+  z-index: 3;
+  min-width: 164px;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  font-size: 12.5px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.chart-tip__head {
+  margin-bottom: 5px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.chart-tip__sub {
+  margin: -2px 0 6px;
+  color: var(--muted-strong);
+  font-size: 12px;
+}
+
+.chart-tip__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 1px 0;
+}
+
+.chart-tip__label {
+  flex: 1;
+  color: var(--muted-strong);
+  white-space: nowrap;
+}
+
+.chart-tip__value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+/* ---------- Legends ---------- */
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  margin: 14px 0 0;
+  color: var(--muted-strong);
+  font-size: 12.5px;
+}
+
+.legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.legend__item--muted {
+  color: var(--muted);
+}
+
+.swatch {
+  display: inline-block;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+}
+
+.swatch--outlined {
+  border: 1px solid var(--line-strong);
+}
+
+.swatch--band-outer {
+  background: rgba(31, 108, 159, 0.1);
+  border: 1px solid rgba(31, 108, 159, 0.28);
+}
+
+.swatch--band-inner {
+  background: rgba(31, 108, 159, 0.2);
+  border: 1px solid rgba(31, 108, 159, 0.4);
+}
+
+/* ---------- Heatmap, stacked bar, bar list ---------- */
+
+.scroll-x {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.heatmap__readout {
+  min-height: 22px;
+  margin: 0 0 8px;
+  color: var(--muted-strong);
+  font-size: 13px;
+}
+
+.legend--scale {
+  margin-top: 16px;
+}
+
+.stack-bar {
+  display: flex;
+  gap: 2px;
+  height: 14px;
+  margin: 4px 0 22px;
+  overflow: hidden;
+  border-radius: 3px;
+}
+
+.stack-bar__segment {
+  flex-basis: 0;
+}
+
+.key-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px 36px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.key-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+
+.key-list__name {
+  flex: 1;
+}
+
+.bar-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bar-list__row {
+  display: grid;
+  grid-template-columns: minmax(100px, 220px) 1fr 64px;
+  align-items: center;
+  gap: 16px;
+  padding: 7px 0;
+}
+
+.bar-list__label {
+  overflow-wrap: anywhere;
+}
+
+.bar-list__value {
+  color: var(--muted-strong);
+  font-size: 13px;
+  text-align: right;
+}
+
+.bar-list .thin-bar {
+  height: 6px;
+}
+
+@media (max-width: 640px) {
+  .bar-list__row {
+    grid-template-columns: minmax(80px, 130px) 1fr 52px;
+    gap: 10px;
+  }
+}

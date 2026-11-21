@@ -103,6 +103,9 @@ def build_panel(prices, macro) -> pd.DataFrame        # MultiIndex (date, ticker
 def features_asof(prices, macro, asof) -> pd.DataFrame  # one feature row per ticker at any date (same code path as build_panel: no train/serve skew)
 def walk_forward_predictions(panel) -> pd.DataFrame   # index (date, ticker); columns "vol_pred" (annualised), "ret_pred" (monthly excess),
                                                       # from the SELECTED models, strictly out-of-sample; reused by backtest.py
+def walk_forward_predictions_nested(panel) -> NestedPredictions
+    # .predictions: same layout as walk_forward_predictions, but the model choice is also out of sample.
+    # .selection: [{"from": "YYYY-MM-DD", "vol": key, "ret": key}], one per annual refit; used by backtest.py
 def walk_forward_evaluate(panel) -> dict              # the model_eval.json payload below
 def fit_models(panel, asof: pd.Timestamp) -> object    # selected vol + return models fitted on rows whose target month ended on or before asof
 def forecast(prices, macro, asof: pd.Timestamp | None = None, models=None) -> dict
@@ -123,9 +126,11 @@ def forecast(prices, macro, asof: pd.Timestamp | None = None, models=None) -> di
 ```
 Model selection rule (decided before looking at test results and stated in the report): the selected vol model is the one with the lowest QLIKE over the walk-forward period; the selected return model is the one with the highest IC. The return views enter the portfolio only through Black-Litterman with `VIEW_CONFIDENCE`, so weak return skill cannot dominate the allocation.
 
+Nested selection (used by the backtest, because the rule above picks a model with results from the whole period, which would leak the future into a backtest): at each annual refit date T the models are chosen again with the same rule (lowest QLIKE, highest mean IC) using only out-of-sample predictions dated before T, and only once at least `NESTED_MIN_HISTORY_MONTHS` = 24 months of them exist. Before that the theory-based defaults apply: `har` for volatility (the standard econometric benchmark) and `hist_mean` for returns (the conservative baseline).
+
 ## backtest.py
 
-Monthly rebalancing on month-ends from `BACKTEST_START` to the last full month; daily returns between rebalances with weights drifting with prices; cost = `TRANSACTION_COST_BPS`/1e4 x sum |w_target - w_drifted| at each rebalance. Risk-free from IRX. Everything at rebalance date T uses data <= T; ML forecasts at T come from `forecast.walk_forward_predictions` (models refit every 12 months on rows with t < T), so the backtest and the model evaluation use identical out-of-sample predictions.
+Monthly rebalancing on month-ends from `BACKTEST_START` to the last full month; daily returns between rebalances with weights drifting with prices; cost = `TRANSACTION_COST_BPS`/1e4 x sum |w_target - w_drifted| at each rebalance. Risk-free from IRX. Everything at rebalance date T uses data <= T; ML forecasts at T come from `forecast.walk_forward_predictions_nested` (models refit every 12 months on rows with t < T, and the model choice made only from out-of-sample results before T), so the backtest carries no model-selection look-ahead. Rebalance dates are the last trading day of each month with a forecast (first 2012-03-30, last 2026-09-30); forecasts are looked up by the calendar month-end label of that day. The test ends on the last trading day of the month after the last forecast (2026-10-30). All optimised strategies share the long-only, `MAX_WEIGHT` constraints. The first purchase is not charged (identical for every strategy) and is not counted in `avg_turnover`; cost is charged on the total traded value (buys plus sells), while turnover is one-way, so a rebalance costs 2 x turnover x `TRANSACTION_COST_BPS`/1e4.
 
 Strategies (key: label):
 - `equal_weight`: Equal weight (1/N)
@@ -138,14 +143,16 @@ Strategies (key: label):
 `python -m robo.backtest` writes `data/cache/backtest.json`:
 ```json
 {"generated_at_utc": "...", "start": "YYYY-MM-DD", "end": "YYYY-MM-DD", "cost_bps": 10, "view_confidence": 0.25,
- "dates": ["weekly dates (Friday closes) shared by all series"],
+ "dates": ["weekly dates (last trading day of each week, plus the first and last day of the test) shared by all series"],
  "strategies": [{"key": "robo_3", "label": "Harbour Balanced", "group": "benchmark"|"robo"|"ablation", "target_vol": 0.10 | null,
    "metrics": {"cagr": 0, "volatility": 0, "sharpe": 0, "sortino": 0, "max_drawdown": 0, "calmar": 0, "var_95": 0, "cvar_95": 0,
                "avg_turnover": 0, "total_return": 0, "best_month": 0, "worst_month": 0},
    "equity": [growth of 1.0, aligned to dates], "drawdown": [aligned to dates, <= 0],
    "weights_last": {"SPY": 0.2}}],
- "risk_targeting": [{"level": 1, "name": "Conservative", "target_vol": 0.04, "realized_vol": 0.0, "ratio": 0.0}]}
+ "risk_targeting": [{"level": 1, "name": "Conservative", "target_vol": 0.04, "realized_vol": 0.0, "ratio": 0.0}],
+ "model_selection": [{"from": "2012-03-31", "vol": "har", "ret": "hist_mean"}]}
 ```
+`model_selection` is the nested selection path: the volatility and return model in force from each annual refit date (month-end label) onwards. `weights_last` lists all 14 tickers (zero weights included) and is the target at the last rebalance. Ratios whose denominator is zero (no risk, no drawdown) are reported as 0.
 Metric definitions: CAGR geometric; volatility = daily std x sqrt(252); Sharpe = mean daily excess return / daily std x sqrt(252); Sortino uses downside deviation of daily excess returns; max drawdown negative fraction; Calmar = CAGR / |max DD|; VaR/CVaR 95% = historical, daily, reported as positive loss fractions; avg_turnover = mean one-way turnover per rebalance.
 
 ## advisor.py
@@ -210,3 +217,4 @@ Vite + React 18/19 + TypeScript, in `frontend/`. Dev server on 5173 proxies `/ap
 
 - 2026-11-21: initial spec.
 - 2026-11-21: `BACKTEST_START` moved to 2012-03-31, the first out-of-sample ML forecast (features need a 252-day warm-up, then `MIN_TRAIN_MONTHS`). Panel dates are calendar month-end labels (may fall on a weekend); look predictions up with an as-of rule, never exact trading-day keys. `risk_profile.profile_for_level(level)` added. `forecast.fit_models` accepts `selected={"vol","ret"}` to skip re-selection. The backtest selects models with nested walk-forward selection (only out-of-sample results dated before each refit), so it carries no model-selection look-ahead.
+- 2026-11-21: `forecast.walk_forward_predictions_nested` added (nested model selection with theory-based defaults until 24 months of out-of-sample history exist); `backtest.json` gains `model_selection` (the selection path, `[{"from", "vol", "ret"}]`) and the backtest uses the nested predictions instead of `walk_forward_predictions`. Backtest conventions written into the spec: rebalance on the last trading day of the month, forecasts looked up by calendar month-end label, weekly dates are last trading days of the week, first purchase not charged, turnover one-way.

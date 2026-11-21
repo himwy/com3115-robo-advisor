@@ -579,11 +579,98 @@ def walk_forward_predictions(panel: pd.DataFrame, *, min_train_months: int = MIN
 
     The model *choice* uses the whole evaluation period (as the written rule
     says), which is a mild form of selection bias with only six and three
-    candidates; the forecasts themselves never use future data.
+    candidates; the forecasts themselves never use future data.  Use
+    ``walk_forward_predictions_nested`` when even the choice must be free of it.
     """
     result = _walk_forward(panel, min_train_months, retrain_every_months)
     chosen, oos = result.selected, result.oos
     return pd.DataFrame({"vol_pred": oos[f"vol_{chosen['vol']}"], "ret_pred": oos[f"ret_{chosen['ret']}"]})
+
+
+# ----------------------------------------------------------------------------
+# Nested model selection (no look-ahead in the choice of model)
+# ----------------------------------------------------------------------------
+
+NESTED_MIN_HISTORY_MONTHS = 24
+# Used until enough out-of-sample history exists.  Both are chosen on theory, not
+# on results: HAR is the standard econometric benchmark for realised volatility,
+# and the historical mean is the conservative baseline for expected returns.
+NESTED_DEFAULT_MODELS: dict[str, str] = {"vol": "har", "ret": "hist_mean"}
+
+
+@dataclass(frozen=True)
+class NestedPredictions:
+    """Out-of-sample forecasts plus the model chosen at every annual refit.
+
+    ``predictions`` has the layout of ``walk_forward_predictions``.  ``selection``
+    lists ``{"from": "YYYY-MM-DD", "vol": key, "ret": key}``, one entry per refit,
+    where ``from`` is the month-end label at which that choice starts to apply.
+    """
+
+    predictions: pd.DataFrame
+    selection: list[dict]
+
+
+def _history_scores(oos: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Month-by-month accuracy of every candidate (rows: month, columns: model key).
+
+    Returns the QLIKE loss of each volatility candidate (averaged over assets) and
+    the rank IC of each return candidate.  They are computed once and then sliced
+    by date, so the choice at a refit only ever sees months before it.
+    """
+    actual = oos["rv_next"].to_numpy()
+    qlike = pd.DataFrame({key: qlike_loss(actual, oos[f"vol_{key}"].to_numpy()) for key in VOL_CANDIDATES},
+                         index=oos.index).groupby(level="date").mean()
+    ic = pd.DataFrame({key: _monthly_ic(oos, key) for key in RET_CANDIDATES})
+    return qlike, ic
+
+
+def _nested_choice(qlike: pd.DataFrame, ic: pd.DataFrame, refit: pd.Timestamp,
+                   min_history: int) -> dict[str, str]:
+    """The models to use from month-end ``refit``, judged on months strictly before it.
+
+    The target of the month labelled t is the following month, so every month
+    before ``refit`` has a fully realised outcome by the refit date.  With fewer
+    than ``min_history`` such months a ranking would be mostly noise, so the
+    theory-based defaults apply instead.  Otherwise the same rule as
+    ``select_models`` is used: lowest QLIKE for volatility, highest IC for returns.
+    """
+    seen_qlike, seen_ic = qlike[qlike.index < refit], ic[ic.index < refit]
+    if len(seen_qlike) < min_history:
+        return dict(NESTED_DEFAULT_MODELS)
+    return select_models(
+        [{"key": key, "qlike": float(value)} for key, value in seen_qlike.mean().items()],
+        [{"key": key, "ic_mean": float(value)} for key, value in seen_ic.mean().items()],
+    )
+
+
+def walk_forward_predictions_nested(panel: pd.DataFrame, *, min_train_months: int = MIN_TRAIN_MONTHS,
+                                    retrain_every_months: int = RETRAIN_EVERY_MONTHS,
+                                    min_history_months: int = NESTED_MIN_HISTORY_MONTHS) -> NestedPredictions:
+    """Out-of-sample forecasts where the model *choice* is also out of sample.
+
+    ``walk_forward_predictions`` picks the best model using results from the whole
+    evaluation period, so a backtest built on it quietly uses the future to choose
+    its forecaster.  Here the choice is made again at every annual refit date T,
+    using only the out-of-sample predictions dated before T (their outcomes were
+    known by T).  Until ``min_history_months`` of such history exist the
+    theory-based defaults (HAR volatility, historical-mean returns) are used.
+    This is nested model selection: an outer walk-forward over the choice of model
+    wrapped around the inner walk-forward that fits it.
+    """
+    oos = _walk_forward(panel, min_train_months, retrain_every_months).oos
+    months = panel.index.get_level_values("date").unique().sort_values()
+    qlike, ic = _history_scores(oos)
+    dates = oos.index.get_level_values("date")
+    pieces, selection = [], []
+    for first, last in _blocks(len(months), min_train_months, retrain_every_months):
+        refit = months[first]
+        chosen = _nested_choice(qlike, ic, refit, min_history_months)
+        block = oos[(dates >= refit) & (dates <= months[last])]
+        pieces.append(pd.DataFrame({"vol_pred": block[f"vol_{chosen['vol']}"],
+                                    "ret_pred": block[f"ret_{chosen['ret']}"]}))
+        selection.append({"from": refit.strftime("%Y-%m-%d"), **chosen})
+    return NestedPredictions(pd.concat(pieces), selection)
 
 
 # ----------------------------------------------------------------------------

@@ -1,0 +1,353 @@
+/*
+ * Design tokens, reset, typography and the page shell.
+ *
+ * Warm monochrome: colour appears only where it carries meaning (gain and loss,
+ * caution, the Harbour series in charts). Everything is flat: hairline borders,
+ * 8px radius, no gradients and no shadows heavier than a whisper.
+ */
+
+:root {
+  --canvas: #fbfbfa;
+  --surface: #ffffff;
+  --text: #2f3437;
+  --ink: #111111;
+  --muted: #787774;
+  --muted-strong: #65645f;
+  --line: #eaeaea;
+  --line-strong: #d8d7d3;
+  --fill-quiet: #f1f0ed;
+
+  --blue-bg: #e1f3fe;
+  --blue-fg: #1f6c9f;
+  --blue-line: #c3e1f4;
+  --green-bg: #edf3ec;
+  --green-fg: #346538;
+  --green-line: #d3e2d1;
+  --red-bg: #fdebec;
+  --red-fg: #9f2f2d;
+  --red-line: #f5cfd1;
+  --yellow-bg: #fbf3db;
+  --yellow-fg: #956400;
+  --yellow-line: #f1e2b4;
+
+  --font-sans: "Geist", "Helvetica Neue", Arial, sans-serif;
+  --font-serif: "Newsreader", "Iowan Old Style", Georgia, serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Consolas, monospace;
+
+  --radius: 8px;
+  --radius-small: 5px;
+  --column: 1120px;
+  --gutter: 16px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: light;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--ink);
+}
+
+p {
+  margin: 0 0 12px;
+}
+
+p:last-child {
+  margin-bottom: 0;
+}
+
+ul,
+ol {
+  margin: 0;
+  padding: 0;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--blue-fg);
+  outline-offset: 2px;
+}
+
+/* Numbers always use the monospace face with tabular figures so columns align. */
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.mono-cell {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.muted {
+  color: var(--muted-strong);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- Page shell ---------- */
+
+.skip-link {
+  position: absolute;
+  left: var(--gutter);
+  top: -48px;
+  z-index: 30;
+  padding: 8px 12px;
+  background: var(--ink);
+  color: #fff;
+  border-radius: var(--radius-small);
+  font-size: 14px;
+}
+
+.skip-link:focus {
+  top: 8px;
+}
+
+.topbar {
+  background: var(--canvas);
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar__inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 40px;
+  max-width: var(--column);
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+}
+
+.wordmark {
+  padding: 12px 0;
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  text-decoration: none;
+  color: var(--ink);
+}
+
+/* The list scrolls inside its own box on narrow screens; min-width: 0 lets the wrapper shrink to the viewport. */
+.topbar nav {
+  min-width: 0;
+}
+
+.nav {
+  display: flex;
+  gap: 24px;
+  margin: 0;
+  list-style: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.nav::-webkit-scrollbar {
+  display: none;
+}
+
+.nav__link {
+  display: block;
+  padding: 18px 0 16px;
+  border-bottom: 1px solid transparent;
+  color: var(--muted-strong);
+  font-size: 14px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.nav__link:hover {
+  color: var(--ink);
+}
+
+.nav__link[aria-current="page"] {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.page {
+  max-width: var(--column);
+  margin: 0 auto;
+  padding: 56px var(--gutter) 112px;
+}
+
+.page:focus {
+  outline: none;
+}
+
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  animation: view-in 240ms ease-out both;
+}
+
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.footer {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  background: var(--canvas);
+  border-top: 1px solid var(--line);
+}
+
+.footer__inner {
+  max-width: var(--column);
+  margin: 0 auto;
+  padding: 9px var(--gutter);
+  color: var(--muted-strong);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+/* ---------- Page header ---------- */
+
+.page-head {
+  margin-bottom: 16px;
+}
+
+.eyebrow {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.page-title {
+  font-size: clamp(34px, 5.5vw, 52px);
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+}
+
+.lead {
+  max-width: 64ch;
+  margin: 16px 0 0;
+  color: var(--muted-strong);
+  font-size: 17px;
+  line-height: 1.55;
+}
+
+/* ---------- Narrow screens ---------- */
+
+@media (min-width: 641px) {
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+}
+
+@media (max-width: 640px) {
+  .page {
+    padding-top: 32px;
+    padding-bottom: 96px;
+  }
+
+  .topbar__inner {
+    gap: 0;
+  }
+
+  .wordmark {
+    flex: 1 0 100%;
+    padding: 12px 0 0;
+  }
+
+  .topbar nav {
+    flex: 1 0 100%;
+  }
+
+  .nav {
+    gap: 20px;
+  }
+
+  .nav__link {
+    padding: 12px 0 10px;
+  }
+
+  .lead {
+    font-size: 16px;
+  }
+}
+
+/* ---------- Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .view {
+    animation: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}
