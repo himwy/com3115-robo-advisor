@@ -94,4 +94,4 @@ PROJECTION_PATHS = 5000
 REBALANCE_BAND = 0.05      # trade only when an asset is >5 percentage points off target
 OVERLAY_ASSET = "SHY"      # cash-like ETF that absorbs the risk overlay's de-risking
 
-MODEL_VERSION = "2.0.0"
+MODEL_VERSION = "3.0.0"

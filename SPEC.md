@@ -156,6 +156,24 @@ Strategies (key: label):
 `model_selection` is the nested selection path: the volatility and return model in force from each annual refit date (month-end label) onwards. `overlay_share` (fraction of rebalance dates on which the overlay de-risked, k < 1) and `avg_scale` (mean k) appear only on strategies that have a risk overlay (`robo_1..5`, `abl_ewma_overlay`, `abl_no_views`, `abl_no_band`, `abl_conf_100`). `weights_last` lists all 14 tickers (zero weights included) and is the target at the last rebalance (the recommendation, which may differ from the drifted holdings of a banded strategy). Ratios whose denominator is zero (no risk, no drawdown) are reported as 0.
 Metric definitions: CAGR geometric; volatility = daily std x sqrt(252); Sharpe = mean daily excess return / daily std x sqrt(252); Sortino uses downside deviation of daily excess returns; max drawdown negative fraction; Calmar = CAGR / |max DD|; VaR/CVaR 95% = historical, daily, reported as positive loss fractions; avg_turnover = mean one-way turnover per rebalance date (zero in months without a trade).
 
+## construction.py, v3 amendment: skill-scaled views (final design)
+
+**Why v3.** The v2 backtest isolated one remaining methodological error: the ML return forecasts entered Black-Litterman at face value (12 x the monthly prediction; mean |view| 5.9% a year against a mean |prior| of 2.0%), although the return model's out-of-sample R^2 versus the historical mean is negative. A 25% blend of such views still moved expected returns by more than the prior itself, so the max-return optimiser kept jumping between corner solutions (31% monthly turnover), and the no-views ablation beat the product. The textbook remedy is to convert forecasts into expected-return tilts in proportion to demonstrated skill, Grinold and Kahn's forecasting rule "alpha = IC x volatility x score" (Active Portfolio Management, 2nd ed., 2000). The rule is fixed here before any v3 result exists; after v3 the design is frozen and whatever it produces is reported.
+
+```python
+def skill_scaled_views(prior: pd.Series, ret_pred: pd.Series, vol: pd.Series, ic: float) -> pd.Series
+    # prior: equilibrium excess returns (annual); ret_pred: monthly excess-return predictions; vol: annual ML vols
+    # score_i = 12 * ret_pred_i / vol_i  (predicted Sharpe-like signal)
+    # z = cross-sectional z-score of score (population std); clipped to [-3, 3]; all zeros if std == 0
+    # alpha_i = max(ic, 0) * vol_i * z_i                     (annual)
+    # returns views = prior + alpha
+```
+- **Skill (IC).** Backtest: at each rebalance date T, `ic` is the mean monthly cross-sectional Spearman IC of the return model in force, computed only from its out-of-sample predictions dated before T, and only once `NESTED_MIN_HISTORY_MONTHS` (24) months exist; before that `ic = 0`, so there are no views until the model has a track record (this also removes the 2013 gold/Treasury concentration caused by the default historical-mean views). Live (advisor): the selected return model's walk-forward `ic_mean` from the evaluation (all out-of-sample history before the snapshot date).
+- **Everything else unchanged:** Black-Litterman confidence `VIEW_CONFIDENCE` (0.25), Ledoit-Wolf core, ML overlay, 5-point band, profile targets.
+- **Strategies:** `robo_1..5` = v3. Ablations (profile 3): `abl_v1` (v1), `abl_v2` (v2: raw views at face value, otherwise identical), `abl_no_overlay`, `abl_ewma_overlay`, `abl_no_views`, `abl_no_band`, `abl_conf_100` (all with v3 skill-scaled views unless the key says otherwise).
+- **Payload:** holdings gain `"ml_alpha"` (annual tilt, prior-relative); `ml_view` stays the total-return view (rf + prior + alpha); `method` gains `"view_skill_ic"` and `expected_returns` reads "Black-Litterman: equilibrium prior + skill-scaled ML views (alpha = IC x volatility x score)".
+- `MODEL_VERSION` 3.0.0.
+
 ## construction.py (portfolio construction v2: the single source of truth for Harbour weights)
 
 **Why v2.** The first design (v1) re-optimised every month with the ML covariance inside both the equilibrium prior and the volatility constraint. In the backtest that produced 25-45% one-way turnover per month (versus about 2% with the Ledoit-Wolf covariance): month-to-month changes in the forecast covariance flip the corner solution of the max-return-at-target-volatility problem, the classic instability of Markowitz optimisation, and costs ate the returns (Balanced: Sharpe 0.22 vs 0.49 without ML). v2 gives each estimate the job it is good at: the slow, shrunk Ledoit-Wolf covariance sets the strategic mix, and the ML volatility forecast, which is genuinely predictive, controls risk.
@@ -227,7 +245,7 @@ Portfolio payload:
              "explanation": "The model forecasts 12.0% volatility for the core mix, above your 10.0% budget, so 17% is held in short-term Treasuries."},
  "method": {"covariance": "Strategic core: Ledoit-Wolf (3y). Risk overlay: ML volatility x Ledoit-Wolf correlation",
             "expected_returns": "Black-Litterman: equilibrium prior + ML views",
-            "view_confidence": 0.25, "tau": 0.05, "risk_aversion": 2.5, "max_weight": 0.35, "rebalance_band": 0.05, "model_version": "2.0.0"}}
+            "view_confidence": 0.25, "tau": 0.05, "risk_aversion": 2.5, "max_weight": 0.35, "rebalance_band": 0.05, "model_version": "3.0.0"}}
 ```
 Each holding also carries `"core_weight"` (before the overlay). `volatility` is the ML-forecast volatility of the final weights; `frontier`, `profile_points` and `asset_points` are computed with the Ledoit-Wolf covariance and posterior returns (the strategic view). Returns in `holdings`, `frontier`, `profile_points`, `asset_points` and `expected_return` are total (rf added). `holdings` lists all 14 assets sorted by weight descending. Projection: Monte Carlo with monthly lognormal steps from the portfolio's expected return and volatility, `PROJECTION_PATHS` paths, seeded; values in currency, starting at `amount`.
 
@@ -252,3 +270,4 @@ Vite + React 18/19 + TypeScript, in `frontend/`. Dev server on 5173 proxies `/ap
 - 2026-11-21: portfolio construction v2 (`construction.py`: Ledoit-Wolf strategic core + ML volatility overlay + 5-point rebalancing band) after the v1 backtest showed 25-45% monthly turnover; v1 kept as ablation `abl_v1`. New config `REBALANCE_BAND`, `OVERLAY_ASSET`. Portfolio payload gains `overlay` and `holdings[].core_weight`; `/api/profile` returns `profile_id`; audit log records profile events and method deviations.
 - 2026-11-21: `forecast.walk_forward_predictions_nested` added (nested model selection with theory-based defaults until 24 months of out-of-sample history exist); `backtest.json` gains `model_selection` (the selection path, `[{"from", "vol", "ret"}]`) and the backtest uses the nested predictions instead of `walk_forward_predictions`. Backtest conventions written into the spec: rebalance on the last trading day of the month, forecasts looked up by calendar month-end label, weekly dates are last trading days of the week, first purchase not charged, turnover one-way.
 - 2026-11-21: `construction.py` implemented. The overlay scale solves the blend's forecast volatility exactly (`overlay_scale`) instead of using the riskless-cash shortcut, so the budget is a true ceiling; `abl_*` ablations replaced as listed above; `backtest.json` gains top-level `rebalance_band` and per-strategy `description`, `overlay_share`, `avg_scale`; the band is part of the simulation (`simulate(..., band)`), measured against drifted holdings.
+- 2026-11-22: v3 amendment (skill-scaled views, alpha = IC x vol x score; no views before 24 months of out-of-sample track record). Design frozen after v3.
