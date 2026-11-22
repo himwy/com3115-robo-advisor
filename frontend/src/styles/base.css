@@ -183,7 +183,7 @@ fieldset {
   color: var(--ink);
 }
 
-/* The list scrolls inside its own box on narrow screens; min-width: 0 lets the wrapper shrink to the viewport. */
+/* min-width: 0 lets the wrapper shrink to the viewport; the list scrolls only if a very wide font ever overflows it. */
 .topbar nav {
   min-width: 0;
 }
@@ -334,7 +334,7 @@ fieldset {
   }
 }
 
-/* At about 390px all six links fit on one line; narrower than that the list scrolls inside its own box. */
+/* From 385px up all six links fit on one line (390px phones included). */
 @media (max-width: 480px) {
   .nav {
     gap: 11px;
@@ -346,6 +346,23 @@ fieldset {
 
   .lead {
     font-size: 16px;
+  }
+}
+
+/* Narrower than 385px the six links no longer fit in one row, so they sit in two neat rows of three
+   instead of scrolling sideways. Each column is as wide as its longest link and the columns share the spare width. */
+@media (max-width: 384px) {
+  .nav {
+    display: grid;
+    grid-template-columns: repeat(3, auto);
+    justify-content: space-between;
+    gap: 0 12px;
+    overflow-x: visible;
+  }
+
+  .nav__link {
+    width: fit-content;
+    padding: 10px 0 8px;
   }
 }
 

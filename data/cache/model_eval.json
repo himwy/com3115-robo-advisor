@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-11-21T15:01:19Z",
+  "generated_at_utc": "2026-11-22T06:12:03Z",
   "eval_start": "2012-03-31",
   "eval_end": "2026-09-30",
   "n_obs": 2450,
@@ -917,6 +917,6 @@
         "hit_rate": 0.541633
       }
     ],
-    "note": "Next-month returns are close to unpredictable. The selected model, Gradient boosting (HGB), ranks assets with a mean rank correlation (IC) of 0.081 (t = 2.6), small but statistically distinguishable from zero, and does not beat the historical-mean baseline out of sample (R^2 -0.8%). Harbour therefore uses these forecasts only as Black-Litterman views at 25% confidence, so a weak signal can tilt the portfolio but never dominate it."
+    "note": "Next-month returns are close to unpredictable. The selected model, Gradient boosting (HGB), ranks assets with a mean rank correlation (IC) of 0.081 (t = 2.6), small but statistically distinguishable from zero, and does not beat the historical-mean baseline out of sample (R^2 -0.8%). Harbour therefore does not take the size of these forecasts at face value. It keeps their ranking of the assets and sets the size of each tilt from the measured IC (alpha = IC x volatility x score), so a model with no skill adds no tilt. The tilted returns then enter Black-Litterman at 25% confidence, so a weak signal can nudge the portfolio but never dominate it."
   }
 }

@@ -49,8 +49,8 @@ export function DisclosuresView() {
         <Section title="What a licensed service would need">
           <p>
             A real service that did what Harbour does would be a regulated business in Hong Kong. Under the Securities and Futures Ordinance, a tool that makes specific
-            recommendations from a client&apos;s own risk profile counts as advising on securities (Type 4). Rebalancing automatically under delegated discretion would be asset
-            management (Type 9). Placing orders would, in the project team&apos;s analysis, be dealing in securities (Type 1). Each activity needs a licensed corporation with at
+            recommendations from a client&apos;s own risk profile counts as advising on securities (Type 4). Rebalancing automatically under delegated discretion would, in the
+            project team&apos;s analysis, be asset management (Type 9). Placing orders would, in the project team&apos;s analysis, be dealing in securities (Type 1). Each activity needs a licensed corporation with at
             least two responsible officers.
           </p>
           <p>
@@ -81,7 +81,14 @@ export function DisclosuresView() {
           <ul className="plain-list plain-list--spaced">
             <li>It uses bands, not amounts. It does not ask for your income or net worth, and it has no test of investment knowledge or box for extra context.</li>
             <li>It compares the two scores, not individual answers, so answers that pull in opposite directions can go unflagged.</li>
-            <li>Someone who says they cannot accept any loss still receives a Conservative profile, not a refusal.</li>
+            <li>
+              Someone who says they cannot accept any loss is neither refused nor capped. That answer lowers the willingness score, but the profile still follows the other
+              answers and can be well above Conservative.
+            </li>
+            <li>
+              The Portfolio page lets you view a level above your questionnaire result. It shows a caution and the view is for comparison only, but nothing blocks it. The
+              &quot;skip and pick a profile&quot; route uses a level that is not assessed at all.
+            </li>
             <li>
               Nothing limits how often it can be retaken. The SFC&apos;s 2022 review of online platforms found a client who changed a risk questionnaire eight times in an hour and
               ended with a higher risk class. Every attempt here is recorded, so retakes can be seen afterwards, but none is blocked.
@@ -102,7 +109,8 @@ export function DisclosuresView() {
             clearing the site data removes it. Nothing is shared with third parties.
           </p>
           <p>
-            The log is a plain file that is added to, not a tamper-evident store. It does not record the disclosures shown, the explanation text or a client identifier. A
+            The log is a plain file that is added to, not a tamper-evident store. It does not record the disclosures shown, the explanation text or a client identifier. The
+            server&apos;s audit address has no login, so on a shared server anyone who can reach it can read recent records, answers included. A
             licensed firm would also have to keep audit trails of profiling, product selection and advice for at least two years, and, once it holds real client data, follow the
             six data protection principles of the Personal Data (Privacy) Ordinance: a collection statement, a retention rule, security, and rights to see and correct the data.
           </p>
@@ -211,8 +219,8 @@ export function DisclosuresView() {
         <Section title="Contact and complaints">
           <p>
             Questions or corrections about this prototype go to the COM3115 project team at Hang Seng University of Hong Kong, through the course instructor. Harbour has no
-            complaints procedure, because it is not a firm and has no clients. A licensed firm must handle complaints promptly, publish a contact on its platform and tell clients
-            they can refer a dispute to the Financial Dispute Resolution Centre.
+            complaints procedure, because it is not a firm and has no clients. A licensed firm must handle complaints in a timely way, publish a contact on its platform and, where a
+            complaint is not remedied promptly, tell the client about further steps, including referring the dispute to the Financial Dispute Resolution Centre.
           </p>
         </Section>
       </article>

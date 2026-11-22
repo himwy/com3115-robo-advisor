@@ -36,11 +36,8 @@ from robo.config import (CACHE_DIR, COV_LOOKBACK_DAYS, MIN_TRAIN_MONTHS, MONTHS,
 from robo.construction import equilibrium_prior, harbour_construction, skill_scaled_views
 from robo.data import daily_log_returns, daily_returns, load_macro, load_prices, monthly_returns, risk_free_daily
 from robo.forecast import (FEATURE_COLUMNS, FEATURE_LABELS, NESTED_MIN_HISTORY_MONTHS, build_panel, features_asof, forecast,
-                           qlike_loss, return_metrics, return_model_ic, walk_forward_evaluate,
+                           qlike_loss, return_metrics, return_model_ic, walk_forward_candidates, walk_forward_evaluate,
                            walk_forward_predictions_nested)
-# Private on purpose: the evaluation needs every candidate's out-of-sample predictions, which the public
-# functions only return for the selected models.
-from robo.forecast import _walk_forward
 from robo.optimizer import black_litterman, cov_from_vol_and_corr, ledoit_wolf_cov
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -190,8 +187,7 @@ kf["n_refits"] = len(first_blocks)
 # ## 3. Volatility forecasting results
 
 # %%
-result = _walk_forward(panel, MIN_TRAIN_MONTHS, RETRAIN_EVERY_MONTHS)
-oos = result.oos
+oos = walk_forward_candidates(panel, min_train_months=MIN_TRAIN_MONTHS, retrain_every_months=RETRAIN_EVERY_MONTHS)
 live_eval = walk_forward_evaluate(panel)
 vol_table = pd.DataFrame(live_eval["volatility"]["models"]).set_index("key")
 selected_vol = live_eval["volatility"]["selected"]

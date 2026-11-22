@@ -568,6 +568,21 @@ def _walk_forward(panel: pd.DataFrame, min_train: int, retrain_every: int) -> Wa
     return _WALK_FORWARD_CACHE[key]
 
 
+def walk_forward_candidates(panel: pd.DataFrame, *, min_train_months: int = MIN_TRAIN_MONTHS,
+                            retrain_every_months: int = RETRAIN_EVERY_MONTHS) -> pd.DataFrame:
+    """Strictly out-of-sample forecasts of every candidate model, indexed by (date, ticker).
+
+    ``walk_forward_predictions`` returns only the selected models.  This returns
+    all of them, for comparing candidates (the evaluation notebook, the tests):
+    columns ``vol_<key>`` (annualised volatility) for every volatility candidate,
+    ``ret_<key>`` (monthly excess return) for every return candidate, and the
+    realised targets ``rv_next`` and ``ret_next``.  It reads the same cached
+    walk-forward as the other functions, so the numbers are identical to
+    theirs; the caller gets a copy.
+    """
+    return _walk_forward(panel, min_train_months, retrain_every_months).oos.copy()
+
+
 def walk_forward_predictions(panel: pd.DataFrame, *, min_train_months: int = MIN_TRAIN_MONTHS,
                              retrain_every_months: int = RETRAIN_EVERY_MONTHS) -> pd.DataFrame:
     """Strictly out-of-sample forecasts from the selected models, indexed by (date, ticker).
@@ -759,9 +774,11 @@ def _return_note(rows: list[dict], key: str) -> str:
     beats = ("beats" if row["r2_oos"] > 0 else "does not beat")
     return (f"Next-month returns are close to unpredictable. The selected model, {row['label']}, ranks assets with "
             f"a mean rank correlation (IC) of {row['ic_mean']:.3f} (t = {row['ic_tstat']:.1f}), {verdict}, and "
-            f"{beats} the historical-mean baseline out of sample (R^2 {row['r2_oos']:.1%}). Harbour therefore uses "
-            f"these forecasts only as Black-Litterman views at {VIEW_CONFIDENCE:.0%} confidence, so a weak signal "
-            f"can tilt the portfolio but never dominate it.")
+            f"{beats} the historical-mean baseline out of sample (R^2 {row['r2_oos']:.1%}). Harbour therefore does "
+            f"not take the size of these forecasts at face value. It keeps their ranking of the assets and sets the "
+            f"size of each tilt from the measured IC (alpha = IC x volatility x score), so a model with no skill adds "
+            f"no tilt. The tilted returns then enter Black-Litterman at {VIEW_CONFIDENCE:.0%} confidence, so a weak "
+            f"signal can nudge the portfolio but never dominate it.")
 
 
 def walk_forward_evaluate(panel: pd.DataFrame, *, min_train_months: int = MIN_TRAIN_MONTHS,
