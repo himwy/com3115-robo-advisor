@@ -25,3 +25,6 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 .claude/
+
+# Generated deployment bundle (scripts/build_vercel.py)
+deploy/

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import uuid
 from dataclasses import dataclass
@@ -95,7 +96,9 @@ FRONTIER_POINTS = 40
 PROJECTION_PERCENTILES = (5, 25, 50, 75, 95)
 HISTORY_YEARS = 5
 DIGITS = 6                          # decimal places kept in JSON output
-AUDIT_LOG_PATH = CACHE_DIR / "advice_log.jsonl"
+# Where audit records go. HARBOUR_AUDIT_LOG overrides it for read-only hosts
+# (for example a serverless deployment, which can only write under /tmp).
+AUDIT_LOG_PATH = Path(os.environ.get("HARBOUR_AUDIT_LOG") or CACHE_DIR / "advice_log.jsonl")
 PROFILE_RESULT_FIELDS = ("level", "capacity", "willingness", "binding", "caps_applied", "warnings")
 
 _WEIGHT_UNITS = 10**DIGITS
